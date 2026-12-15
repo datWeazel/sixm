@@ -1201,7 +1201,11 @@ pub fn run() -> Result<(), String> {
         let mut w = std::io::stdout().lock();
         while let Ok(v) = out.recv() {
             // Captured pages' images are larger than other events.
-            if wire::write_frame(&mut w, &v, wire::event_limit(&v)).is_err() {
+            let written = wire::write_frame(&mut w, &v, wire::event_limit(&v));
+            if crate::capture::counted(&v) {
+                crate::capture::FRAMES_QUEUED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            if written.is_err() {
                 break;
             }
         }

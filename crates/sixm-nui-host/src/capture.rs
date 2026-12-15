@@ -14,7 +14,11 @@ use std::{
     collections::HashMap,
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
-    sync::{OnceLock, mpsc::SyncSender},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc::SyncSender,
+    },
     time::Instant,
 };
 use webview2_com::{
@@ -187,6 +191,9 @@ impl Capture {
         if st.busy || !st.pace.due(Instant::now()) {
             return;
         }
+        if FRAMES_QUEUED.load(Ordering::Acquire) >= FRAMES_AHEAD {
+            return;
+        }
         let Ok(core) = (unsafe { view.controller().CoreWebView2() }) else {
             return;
         };
@@ -219,9 +226,12 @@ impl Capture {
                 }
                 let message =
                     json!({"op":"frame","name":owner,"gen":generation,"at":[at.0, at.1],"png":png});
+                FRAMES_QUEUED.fetch_add(1, Ordering::AcqRel);
                 if events.try_send(message).is_ok() {
                     st.sent = Some(hash);
                     st.hidden_sent = false;
+                } else {
+                    FRAMES_QUEUED.fetch_sub(1, Ordering::AcqRel);
                 }
                 Ok(())
             },
@@ -239,6 +249,17 @@ impl Capture {
             }
         }
     }
+}
+
+/// Captured images queued for the mod and not yet written out. At most
+/// [`FRAMES_AHEAD`]: the images share the helper's one event queue with the
+/// pages' calls, and a queue full of images drops a page's "close".
+pub static FRAMES_QUEUED: AtomicUsize = AtomicUsize::new(0);
+const FRAMES_AHEAD: usize = 2;
+
+/// Whether `v` is a captured image counted in [`FRAMES_QUEUED`].
+pub fn counted(v: &Value) -> bool {
+    v["op"] == "frame" && v.get("png").is_some()
 }
 
 static START: OnceLock<Instant> = OnceLock::new();
