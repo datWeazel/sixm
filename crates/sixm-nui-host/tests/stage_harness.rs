@@ -549,6 +549,37 @@ window.addEventListener('load', () => {
 });
 "#;
 
+/// A page loaded again under its name gets what is sent to it right after
+/// the mount; the page it replaces gets none of it.
+#[test]
+#[ignore = "requires the Windows Edge WebView2 runtime and a desktop session"]
+fn a_message_right_after_a_mount_reaches_the_new_page() {
+    let mut d = Driver::start();
+    let stage = d.wait("stage", |e| e["op"] == "stage");
+    assert_eq!(stage["ok"], true, "stage: {stage}");
+    let files = [("ui/index.html", PAGE), ("ui/main.js", SCRIPT)];
+    d.mount("alpha", 1, &files);
+    d.wait("alpha ready", |e| {
+        e["op"] == "ready" && e["name"] == "alpha" && e["gen"] == 1
+    });
+    d.mount("alpha", 2, &files);
+    d.send(json!({"op":"msg","name":"alpha","data":{"cmd":"early"}}));
+    let early = d.call("early", "alpha", "early");
+    assert_eq!(early, json!({"me": "alpha", "afterLoad": true, "count": 1}));
+    assert!(
+        d.calls
+            .iter()
+            .all(|e| e["route"] != "early" || e["gen"] == 2),
+        "{:?}",
+        d.calls
+    );
+    assert!(
+        !d.others.iter().any(|e| e["op"] == "error"),
+        "{:?}",
+        d.others
+    );
+}
+
 /// A page with `:root{color-scheme:dark}` must not differ in colour scheme from
 /// the stage: Chromium would give its iframe an opaque backdrop over the game.
 #[test]

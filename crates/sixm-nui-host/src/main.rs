@@ -5,6 +5,8 @@ mod capture;
 #[cfg(windows)]
 mod host;
 #[cfg(any(windows, test))]
+mod pace;
+#[cfg(any(windows, test))]
 mod scale;
 // Shared with the mod, which uses the other half of it.
 #[allow(dead_code)]

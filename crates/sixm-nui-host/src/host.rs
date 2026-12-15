@@ -1,4 +1,8 @@
-use crate::{scale::MenuScale, wire};
+use crate::{
+    input::{self, Step, StepKind},
+    scale::MenuScale,
+    wire,
+};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use raw_window_handle::{
     HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle,
@@ -244,10 +248,17 @@ fn reserved(name: &str) -> bool {
 // These follow the game's size with a zoom of their own: the zoom of their
 // iframe in the shared stage, or of their view without the stage.
 fn menu_page(name: &str) -> bool {
-    matches!(name, DIRECTORY_PANE | CONSOLE_PANE | "peds" | "chat" | "roster")
+    matches!(
+        name,
+        DIRECTORY_PANE | CONSOLE_PANE | "peds" | "chat" | "roster"
+    )
 }
 fn pane_height(game_height: i32, top_console: bool) -> i32 {
-    if top_console {(game_height / 4).max(1)} else {game_height.max(1)}
+    if top_console {
+        (game_height / 4).max(1)
+    } else {
+        game_height.max(1)
+    }
 }
 /// Every view of this helper shares one profile (one browser process); each
 /// page still has an origin of its own, so they share no storage.
@@ -506,7 +517,10 @@ fn make_page(
     )?;
     let capture = crate::capture::enabled().then(|| {
         crate::capture::Capture::prepare(&view);
-        crate::capture::Capture::default()
+        crate::capture::Capture::of(input::Doc {
+            page: name.clone(),
+            generation,
+        })
     });
     view.load_url(&url).map_err(|e| e.to_string())?;
     Ok(Page {
@@ -556,7 +570,7 @@ struct Frame {
 }
 /// What the stage's renderer lost.
 enum Fault {
-    /// Pages whose iframe renderer exited (by their iframe names), and why.
+    /// Pages that fail (by their iframe names), and why.
     Frames(Vec<String>, String),
     /// The stage document or the browser: every page goes.
     All(String),
@@ -571,7 +585,8 @@ struct Stage {
     origin: String,
     ready: Rc<Cell<bool>>,
     faults: Rc<RefCell<VecDeque<Fault>>>,
-    queue: Vec<String>,
+    /// Scripts that wait for the stage document, and what kind of step each is.
+    queue: Vec<(String, StepKind)>,
     frames: BTreeMap<String, Frame>,
     shown: bool,
     enabled: bool,
@@ -668,18 +683,31 @@ impl Stage {
             capture,
         })
     }
-    /// Runs stage script in order; what comes before the stage document has loaded waits.
-    fn run(&mut self, js: String) {
+    /// Runs stage script in order; what comes before the stage document has
+    /// loaded waits. A captured stage runs it in the same sequence as its
+    /// input, as what it changes decides where input lands; a message goes
+    /// at once while no step waits, as it moves nothing.
+    fn run(&mut self, js: String, kind: StepKind) {
         if self.ready.get() {
             self.flush();
-            let _ = self.view.evaluate_script(&js);
+            self.send_script(js, kind);
         } else {
-            self.queue.push(js);
+            self.queue.push((js, kind));
         }
     }
     fn flush(&mut self) {
         if self.ready.get() {
-            for js in std::mem::take(&mut self.queue) {
+            for (js, kind) in std::mem::take(&mut self.queue) {
+                self.send_script(js, kind);
+            }
+        }
+    }
+    fn send_script(&self, js: String, kind: StepKind) {
+        match &self.capture {
+            Some(capture) if kind != StepKind::Once || capture.steps_pending() => {
+                capture.step(&self.view, Step { js, kind });
+            }
+            _ => {
                 let _ = self.view.evaluate_script(&js);
             }
         }
@@ -703,15 +731,18 @@ impl Stage {
         );
         let visible = v["hidden"] != true;
         let rect = rect_of(&v["rect"]);
-        self.run(format!(
-            "__sixmStage.mount({},{generation},{},{},{visible},{},{},{});",
-            json!(name),
-            json!(url),
-            json!(origin),
-            json!(rect),
-            v["pinned"] == true,
-            menu_page(&name)
-        ));
+        self.run(
+            format!(
+                "__sixmStage.mount({},{generation},{},{},{visible},{},{},{});",
+                json!(name),
+                json!(url),
+                json!(origin),
+                json!(rect),
+                v["pinned"] == true,
+                menu_page(&name)
+            ),
+            StepKind::State,
+        );
         self.frames.insert(
             name,
             Frame {
@@ -729,7 +760,10 @@ impl Stage {
             return false;
         };
         self.sites.borrow_mut().remove(&f.domain);
-        self.run(format!("__sixmStage.remove({});", json!(name)));
+        self.run(
+            format!("__sixmStage.remove({});", json!(name)),
+            StepKind::State,
+        );
         true
     }
     fn resize(&mut self, game: HWND, visible: bool) {
@@ -770,7 +804,7 @@ impl Stage {
             && let Some(zoom) = self.scale.as_ref().and_then(|s| s.zoom((width, height)))
             && self.zoom_sent != Some(zoom)
         {
-            self.run(format!("__sixmStage.zoom({zoom});"));
+            self.run(format!("__sixmStage.zoom({zoom});"), StepKind::State);
             self.zoom_sent = Some(zoom);
         }
         if visible != self.shown {
@@ -820,6 +854,11 @@ impl Stage {
             }
         }
         self.enabled = enabled;
+        // A captured stage is told its focus in the sequence of its input
+        // (see `focus_to`).
+        if self.capture.is_some() {
+            return;
+        }
         let want = (
             if target.is_some() {
                 focus.to_owned()
@@ -830,14 +869,34 @@ impl Stage {
             enabled,
         );
         if self.focus_sent.as_ref() != Some(&want) {
-            self.run(format!(
+            self.run(
+                format!(
+                    "__sixmStage.focus({},{},{});",
+                    json!(want.0),
+                    want.1,
+                    want.2
+                ),
+                StepKind::Target(None),
+            );
+            self.focus_sent = Some(want);
+        }
+    }
+    /// Tells a captured stage its focus, in the sequence of its input: what
+    /// comes after goes to `target`.
+    fn focus_to(&mut self, want: (String, bool, bool), target: Option<input::Doc>) {
+        if self.focus_sent.as_ref() == Some(&want) {
+            return;
+        }
+        self.run(
+            format!(
                 "__sixmStage.focus({},{},{});",
                 json!(want.0),
                 want.1,
                 want.2
-            ));
-            self.focus_sent = Some(want);
-        }
+            ),
+            StepKind::Target(target),
+        );
+        self.focus_sent = Some(want);
     }
 }
 /// What the stage document tells the host: a page is ready, or a page's callback.
@@ -913,7 +972,7 @@ fn stage_fault(a: &ICoreWebView2ProcessFailedEventArgs) -> Option<Fault> {
             Ok(names)
         })();
         return Some(match names {
-            Ok(names) => Fault::Frames(names, detail),
+            Ok(names) => Fault::Frames(names, format!("NUI page renderer failed ({detail})")),
             Err(_) => Fault::All(format!("NUI page renderer failed ({detail})")),
         });
     }
@@ -959,10 +1018,13 @@ fn resize(p: &mut Page, game: HWND, visible: bool) {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )
         };
-        placed != 0 && p.view.set_bounds(Rect {
-            position: PhysicalPosition::new(0, 0).into(),
-            size: PhysicalSize::new(dims.0 as u32, dims.1 as u32).into(),
-        }).is_ok()
+        placed != 0
+            && p.view
+                .set_bounds(Rect {
+                    position: PhysicalPosition::new(0, 0).into(),
+                    size: PhysicalSize::new(dims.0 as u32, dims.1 as u32).into(),
+                })
+                .is_ok()
     });
     p.position.update(game, &p.view.controller());
     if visible && let Some(scale) = &mut p.scale {
@@ -973,17 +1035,103 @@ fn resize(p: &mut Page, game: HWND, visible: bool) {
         // Remove the native pane from the compositor before asking WebView
         // to stop drawing. A slow renderer must not delay removing stale pixels.
         if !visible {
-            unsafe { ShowWindow(p.container.0.0, SW_HIDE); }
+            unsafe {
+                ShowWindow(p.container.0.0, SW_HIDE);
+            }
         }
         let _ = p.view.set_visible(visible);
         if visible {
-            unsafe { ShowWindow(p.container.0.0, SW_SHOWNA); }
+            unsafe {
+                ShowWindow(p.container.0.0, SW_SHOWNA);
+            }
         }
         p.shown = visible;
     }
 }
+/// Who holds the input now: the focused page, while it is shown, with the
+/// devices it asked for, at its current load, while no SixM menu covers the
+/// pages and the game's window is in front.
+fn current_hold(
+    focus: &str,
+    pages: &BTreeMap<String, Page>,
+    stage: &Option<Stage>,
+    suspended: bool,
+    game: HWND,
+) -> Option<input::Hold> {
+    let page = pages.get(focus).filter(|p| p.visible);
+    let frame = stage
+        .as_ref()
+        .and_then(|s| s.frames.get(focus))
+        .filter(|f| f.visible);
+    let (keyboard, cursor) = page
+        .map(|p| (p.keyboard, p.cursor))
+        .or(frame.map(|f| (f.keyboard, f.cursor)))
+        .unwrap_or_default();
+    let holder = input::Holder {
+        own: page.map(|p| p.generation),
+        framed: frame.map(|f| f.generation),
+        stage_ready: stage.as_ref().is_some_and(|s| s.ready.get()),
+    };
+    let active = !suspended && unsafe { IsIconic(game) == 0 && GetForegroundWindow() == game };
+    input::hold(focus, holder, keyboard, cursor, active)
+}
+
+/// Hands the input to `new`: the page that held it lets go of what it holds
+/// no longer, in the view it held it in.
+fn pass_input(
+    hold: &mut Option<input::Hold>,
+    new: Option<input::Hold>,
+    pages: &BTreeMap<String, Page>,
+    stage: &Option<Stage>,
+) {
+    let what = input::letting_go(hold, &new);
+    if let Some(old) = hold.as_ref()
+        && (what.keys || what.buttons)
+    {
+        if old.stage {
+            if let Some(s) = stage
+                && let Some(capture) = &s.capture
+            {
+                capture.let_go(&s.view, what);
+            }
+        } else if let Some(p) = pages.get(&old.page)
+            && let Some(capture) = &p.capture
+        {
+            capture.let_go(&p.view, what);
+        }
+    }
+    *hold = new;
+}
+
+/// Settles who holds the input: the page that held it lets go of what it
+/// holds no longer, then a captured stage is told its new focus, in that
+/// order in its sequence. Runs wherever the focus, a page or a frame
+/// changes, before the script that changes the frame.
+fn reconcile(
+    hold: &mut Option<input::Hold>,
+    focus: &str,
+    pages: &BTreeMap<String, Page>,
+    stage: &mut Option<Stage>,
+    suspended: bool,
+    game: HWND,
+) {
+    let now = current_hold(focus, pages, stage, suspended, game);
+    pass_input(hold, now, pages, stage);
+    if let Some(s) = stage.as_mut()
+        && s.capture.is_some()
+    {
+        let shown = s
+            .frames
+            .get(focus)
+            .filter(|f| f.visible && (f.keyboard || f.cursor))
+            .map(|f| (focus, f.keyboard));
+        let (want, target) = input::stage_want(shown, hold);
+        s.focus_to(want, target);
+    }
+}
+
 fn apply_focus(p: &Page, game: HWND, active: bool) {
-    // A captured page takes no input: the game keeps the keys.
+    // A captured page's window never takes the input: the mod hands it on.
     if p.capture.is_some() {
         return;
     }
@@ -1074,6 +1222,7 @@ pub fn run() -> Result<(), String> {
     };
     let mut stage_rebuilds = 0;
     let mut focus = String::new();
+    let mut input_hold: Option<input::Hold> = None;
     let mut suspended = false;
     let mut epoch = 0;
     let mut last = Instant::now();
@@ -1106,20 +1255,49 @@ pub fn run() -> Result<(), String> {
                         .filter(|n| s.frames.contains_key(*n))
                         .cloned()
                         .collect(),
-                    format!("NUI page renderer failed ({detail}); input released"),
+                    format!("{detail}; input released"),
                 ),
                 Fault::All(message) => (
                     s.frames.keys().cloned().collect(),
                     format!("{message}; input released"),
                 ),
             };
-            for n in &lost {
-                let generation = s.frames.get(n).map(|f| f.generation);
-                s.remove(n);
-                let _ = ev.try_send(json!({"op":"error","name":n,"gen":generation,"message":why}));
+            // A lost frame owes nothing any more: its document is gone. The
+            // focus leaves it before the stage is told it is gone.
+            let gone: Vec<(String, Option<u64>)> = lost
+                .iter()
+                .map(|n| (n.clone(), s.frames.get(n).map(|f| f.generation)))
+                .collect();
+            for (n, generation) in &gone {
                 if focus == *n {
                     focus.clear();
                 }
+                if let (Some(capture), Some(generation)) = (&s.capture, generation) {
+                    capture.expire(&input::Doc {
+                        page: n.clone(),
+                        generation: *generation,
+                    });
+                }
+            }
+            if matches!(fault, Fault::All(_)) {
+                // The view goes, and what it was owed with it.
+                if input_hold.as_ref().is_some_and(|h| h.stage) {
+                    input_hold = None;
+                }
+            } else {
+                reconcile(
+                    &mut input_hold,
+                    &focus,
+                    &pages,
+                    &mut stage,
+                    suspended,
+                    parent,
+                );
+            }
+            let s = stage.as_mut().unwrap();
+            for (n, generation) in &gone {
+                s.remove(n);
+                let _ = ev.try_send(json!({"op":"error","name":n,"gen":generation,"message":why}));
             }
             if let Fault::All(message) = fault {
                 stage = None;
@@ -1155,6 +1333,15 @@ pub fn run() -> Result<(), String> {
                         focus.clear();
                     }
                     pages.remove(n);
+                    // The page replaced lets go before the stage loses its frame.
+                    reconcile(
+                        &mut input_hold,
+                        &focus,
+                        &pages,
+                        &mut stage,
+                        suspended,
+                        parent,
+                    );
                     epoch += 1;
                     let result = stage.as_mut().unwrap().mount(&v, epoch);
                     if let Err(e) = result {
@@ -1191,11 +1378,25 @@ pub fn run() -> Result<(), String> {
                     update = true;
                 }
                 "remove" => {
-                    let gone =
-                        pages.remove(n).is_some() || stage.as_mut().is_some_and(|s| s.remove(n));
-                    if gone && focus == n {
+                    let known = pages.contains_key(n)
+                        || stage.as_ref().is_some_and(|s| s.frames.contains_key(n));
+                    if known && focus == n {
                         focus.clear();
                         update = true;
+                    }
+                    // The page lets go before it goes.
+                    reconcile(
+                        &mut input_hold,
+                        &focus,
+                        &pages,
+                        &mut stage,
+                        suspended,
+                        parent,
+                    );
+                    if pages.remove(n).is_none()
+                        && let Some(s) = stage.as_mut()
+                    {
+                        s.remove(n);
                     }
                 }
                 "msg" => {
@@ -1205,7 +1406,10 @@ pub fn run() -> Result<(), String> {
                             v["data"]
                         ));
                     } else if let Some(s) = stage.as_mut().filter(|s| s.frames.contains_key(n)) {
-                        s.run(format!("__sixmStage.msg({},{});", json!(n), v["data"]));
+                        s.run(
+                            format!("__sixmStage.msg({},{});", json!(n), v["data"]),
+                            StepKind::Once,
+                        );
                     }
                 }
                 "reply" => {
@@ -1223,11 +1427,14 @@ pub fn run() -> Result<(), String> {
                         .as_mut()
                         .filter(|s| s.frames.get(n).is_some_and(|f| f.generation == generation))
                     {
-                        s.run(format!(
-                            "__sixmStage.reply({},{generation},{id},{});",
-                            json!(n),
-                            v["data"]
-                        ));
+                        s.run(
+                            format!(
+                                "__sixmStage.reply({},{generation},{id},{});",
+                                json!(n),
+                                v["data"]
+                            ),
+                            StepKind::Once,
+                        );
                     }
                 }
                 "focus" => {
@@ -1252,14 +1459,41 @@ pub fn run() -> Result<(), String> {
                 }
                 "visibility" => {
                     let visible = v["value"] == true;
+                    // A page hidden lets go before it is hidden; one shown
+                    // gets its input only after it is.
                     if let Some(p) = pages.get_mut(n) {
                         p.visible = visible;
+                        reconcile(
+                            &mut input_hold,
+                            &focus,
+                            &pages,
+                            &mut stage,
+                            suspended,
+                            parent,
+                        );
                         update = true;
-                    } else if let Some(s) = stage.as_mut()
-                        && let Some(f) = s.frames.get_mut(n)
-                    {
+                    } else if let Some(f) = stage.as_mut().and_then(|s| s.frames.get_mut(n)) {
                         f.visible = visible;
-                        s.run(format!("__sixmStage.show({},{visible});", json!(n)));
+                        if visible {
+                            stage.as_mut().unwrap().run(
+                                format!("__sixmStage.show({},{visible});", json!(n)),
+                                StepKind::State,
+                            );
+                        }
+                        reconcile(
+                            &mut input_hold,
+                            &focus,
+                            &pages,
+                            &mut stage,
+                            suspended,
+                            parent,
+                        );
+                        if !visible {
+                            stage.as_mut().unwrap().run(
+                                format!("__sixmStage.show({},{visible});", json!(n)),
+                                StepKind::State,
+                            );
+                        }
                         update = true;
                     }
                 }
@@ -1271,28 +1505,37 @@ pub fn run() -> Result<(), String> {
                         p.sz = None;
                         update = true;
                     } else if let Some(s) = stage.as_mut().filter(|s| s.frames.contains_key(n)) {
-                        s.run(format!(
-                            "__sixmStage.place({},{},{pinned});",
-                            json!(n),
-                            json!(rect)
-                        ));
+                        s.run(
+                            format!("__sixmStage.place({},{},{pinned});", json!(n), json!(rect)),
+                            StepKind::State,
+                        );
                         update = true;
                     }
                 }
                 "stage_state" => {
                     // Diagnostics (tests, `nui status`): the stage's frames, no page contents.
-                    if let Some(s) = stage.as_ref().filter(|s| s.ready.get()) {
-                        let sender = ev.clone();
-                        let _ = s.view.evaluate_script_with_callback(
-                            &format!("JSON.stringify(__sixmStage.state({}))", v["points"]),
-                            move |r| {
-                                let state = serde_json::from_str::<String>(&r)
-                                    .ok()
-                                    .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-                                    .unwrap_or(Value::Null);
-                                let _ = sender.try_send(json!({"op":"stage_state","state":state}));
-                            },
-                        );
+                    // A captured stage answers in the sequence of its input, so
+                    // the state shows what the input before it met.
+                    let js = format!("JSON.stringify(__sixmStage.state({}))", v["points"]);
+                    let sender = ev.clone();
+                    if let Some(s) = stage.as_ref().filter(|s| s.ready.get())
+                        && let Some(capture) = &s.capture
+                    {
+                        capture.ask(&s.view, js, move |r| {
+                            let state = r
+                                .as_str()
+                                .and_then(|t| serde_json::from_str::<Value>(t).ok())
+                                .unwrap_or(Value::Null);
+                            let _ = sender.try_send(json!({"op":"stage_state","state":state}));
+                        });
+                    } else if let Some(s) = stage.as_ref().filter(|s| s.ready.get()) {
+                        let _ = s.view.evaluate_script_with_callback(&js, move |r| {
+                            let state = serde_json::from_str::<String>(&r)
+                                .ok()
+                                .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+                                .unwrap_or(Value::Null);
+                            let _ = sender.try_send(json!({"op":"stage_state","state":state}));
+                        });
                     } else {
                         let _ = ev.try_send(json!({"op":"stage_state","state":null}));
                     }
@@ -1301,9 +1544,63 @@ pub fn run() -> Result<(), String> {
                     suspended = v["value"] == true;
                     update = true;
                 }
+                // The player's input for a captured page, which only the page
+                // holding the focus, at the load it was sent for, gets.
+                "input" if crate::capture::enabled() => {
+                    let generation = v["gen"].as_u64().unwrap_or(0);
+                    let events: Vec<_> = v["events"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(input::InputEvent::from_value)
+                        .collect();
+                    // Whoever held the input lets go first of what it holds
+                    // no longer: a key down in one page must not stay down
+                    // while the next gets the keyboard.
+                    reconcile(
+                        &mut input_hold,
+                        &focus,
+                        &pages,
+                        &mut stage,
+                        suspended,
+                        parent,
+                    );
+                    let Some(hold) = &input_hold else {
+                        continue;
+                    };
+                    let events: Vec<_> = events.into_iter().filter(|e| hold.takes(e)).collect();
+                    match input::route(n, generation, &input_hold) {
+                        input::Route::Own => {
+                            if let Some(p) = pages.get(n)
+                                && let Some(capture) = &p.capture
+                            {
+                                capture.input(&p.view, &events, p.sz.map_or((0, 0), |(at, _)| at));
+                            }
+                        }
+                        input::Route::Stage => {
+                            if let Some(s) = &stage
+                                && let Some(capture) = &s.capture
+                            {
+                                capture.input(&s.view, &events, (0, 0));
+                            }
+                        }
+                        input::Route::Nowhere => {}
+                    }
+                }
                 _ => {}
             }
         }
+        // A captured view that loses the focus or a device, is removed or
+        // reloaded, or whose game window goes behind another, lets go of
+        // what it holds down.
+        reconcile(
+            &mut input_hold,
+            &focus,
+            &pages,
+            &mut stage,
+            suspended,
+            parent,
+        );
         let restored = unsafe { IsIconic(parent) == 0 };
         let present = !suspended && restored;
         // Losing foreground disables browser input, but the pane remains
@@ -1318,9 +1615,17 @@ pub fn run() -> Result<(), String> {
                 }
             }
             for (n, p) in &mut pages {
-                resize(p, parent, (present || (restored && p.top_console)) && p.visible);
+                resize(
+                    p,
+                    parent,
+                    (present || (restored && p.top_console)) && p.visible,
+                );
                 if update || active != previously_active {
-                    apply_focus(p, parent, !p.top_console && active && p.visible && *n == focus);
+                    apply_focus(
+                        p,
+                        parent,
+                        !p.top_console && active && p.visible && *n == focus,
+                    );
                 }
             }
             // Pinned pages (a HUD) stay above full-window pages, also focused ones.
@@ -1373,6 +1678,45 @@ pub fn run() -> Result<(), String> {
                 capture.tick(&p.view, p.shown, &ev, n, p.generation, at);
             }
         }
+        // A view whose sequence cannot go on: a page that does not let go of
+        // its input is unloaded, a stage whose own scripts fail is made again.
+        if let Some(s) = &stage
+            && let Some(trouble) = s.capture.as_ref().and_then(|c| c.trouble())
+        {
+            let mut faults = s.faults.borrow_mut();
+            match trouble {
+                input::Trouble::Debtor(Some(doc)) => {
+                    s.capture.as_ref().unwrap().expire(&doc);
+                    if s.frames
+                        .get(&doc.page)
+                        .is_some_and(|f| f.generation == doc.generation)
+                    {
+                        faults.push_back(Fault::Frames(
+                            vec![doc.page],
+                            "NUI page does not let go of its input".into(),
+                        ));
+                    }
+                }
+                _ if faults.iter().any(|f| matches!(f, Fault::All(_))) => {}
+                _ => faults.push_back(Fault::All("NUI stage stopped answering".into())),
+            }
+        }
+        let stuck: Vec<String> = pages
+            .iter()
+            .filter(|(_, p)| p.capture.as_ref().is_some_and(|c| c.trouble().is_some()))
+            .map(|(n, _)| n.clone())
+            .collect();
+        for n in stuck {
+            if focus == n {
+                focus.clear();
+            }
+            let generation = pages.get(&n).map(|p| p.generation);
+            if input_hold.as_ref().is_some_and(|h| !h.stage && h.page == n) {
+                input_hold = None;
+            }
+            pages.remove(&n);
+            let _ = ev.try_send(json!({"op":"error","name":n,"gen":generation,"message":"NUI page does not let go of its input; removed"}));
+        }
         thread::sleep(Duration::from_millis(8));
     }
     Ok(())
@@ -1404,7 +1748,13 @@ mod game_window_tests {
 
     #[test]
     fn only_the_stock_menus_follow_the_game_and_only_console_is_short() {
-        for page in ["sixm-system-browser", CONSOLE_PANE, "peds", "chat", "roster"] {
+        for page in [
+            "sixm-system-browser",
+            CONSOLE_PANE,
+            "peds",
+            "chat",
+            "roster",
+        ] {
             assert!(menu_page(page));
         }
         assert!(!menu_page("nui_demo"));
