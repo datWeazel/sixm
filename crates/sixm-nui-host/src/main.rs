@@ -1,6 +1,8 @@
 //! Browser helper isolated from the hot-reloadable SixM DLL.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #[cfg(windows)]
+mod capture;
+#[cfg(windows)]
 mod host;
 #[cfg(any(windows, test))]
 mod scale;

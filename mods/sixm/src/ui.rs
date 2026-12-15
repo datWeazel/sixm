@@ -78,6 +78,8 @@ struct Ui {
     pictures: plates::Pictures,
     /// The race's numbers in the game's look (`race.hud`).
     race_hud: Option<race_hud::RaceHud>,
+    /// Captured NUI pages' textures, by page: the image's serial and its texture.
+    nui: std::collections::BTreeMap<String, (u64, egui::TextureHandle)>,
 }
 
 impl Ui {
@@ -145,6 +147,7 @@ pub fn start(m: &Mod) {
                 plates_alone: false,
                 pictures: plates::Pictures::default(),
                 race_hud: None,
+                nui: Default::default(),
             });
             m.log("ui: the game's frames are hooked for egui");
         }
@@ -352,7 +355,8 @@ pub fn end_tick(m: &Mod) {
                 || u.notice.is_some()
                 || crate::voice::badge()
                 || !u.toasts.is_empty()
-                || u.race_hud.is_some(),
+                || u.race_hud.is_some()
+                || crate::nui_frames::any(),
             !u.plates().is_empty(),
             u.plates_alone && !u.plates_new,
             u.shown,
@@ -917,7 +921,50 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     let dir = m.data_dir();
     #[cfg(windows)]
     let badge = crate::voice::badge();
+    let shots = crate::nui_frames::all();
+    u.nui
+        .retain(|name, _| shots.iter().any(|shot| shot.0 == *name));
+    for (name, serial, _, image) in &shots {
+        if u.nui.get(name).map(|(s, _)| *s) == Some(*serial) {
+            continue;
+        }
+        if let Some((s, texture)) = u.nui.get_mut(name) {
+            texture.set(image.clone(), egui::TextureOptions::LINEAR);
+            *s = *serial;
+        } else {
+            let [w, h] = image.resolution();
+            m.log(&format!("nui capture: {name} shown, {w}x{h} pixels"));
+            let texture = context.load_texture(
+                format!("nui-{name}"),
+                image.clone(),
+                egui::TextureOptions::LINEAR,
+            );
+            u.nui.insert(name.clone(), (*serial, texture));
+        }
+    }
+    // In the order drawn, each where its view lies.
+    let nui: Vec<_> = shots
+        .iter()
+        .filter_map(|(name, _, at, _)| {
+            let (_, texture) = u.nui.get(name)?;
+            Some((texture.id(), texture.resolution(), *at))
+        })
+        .collect();
     let output = context.run_ui(raw, |ui| {
+        // Captured NUI pages lie under everything egui draws.
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(
+            egui::Order::Background,
+            egui::Id::unique("sixm-nui"),
+        ));
+        let points = ui.ctx().pixels_per_point();
+        for (texture, [w, h], (x, y)) in &nui {
+            let rect = egui::Rect::from_min_size(
+                egui::pos2(*x as f32 / points, *y as f32 / points),
+                egui::vec2(*w as f32 / points, *h as f32 / points),
+            );
+            let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+            painter.image(*texture, rect, uv, egui::Color32::WHITE);
+        }
         for (i, surface) in [larp_mod_api::Surface::Menu, larp_mod_api::Surface::Hud]
             .into_iter()
             .enumerate()

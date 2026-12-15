@@ -2,7 +2,15 @@ use serde_json::Value;
 use std::io::{self, Read, Write};
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 pub const MAX_EVENT: usize = 96 * 1024;
+/// The shared stage's view in capture events: no page can have this name.
+pub const STAGE_VIEW: &str = "#stage";
+/// One frame of the pipe, up to `limit` bytes (read by the helper).
+#[allow(dead_code)]
 pub fn read_frame(r: &mut impl Read, limit: usize) -> io::Result<Value> {
+    let buf = read_bytes(r, limit)?;
+    serde_json::from_slice(&buf).map_err(io::Error::other)
+}
+fn read_bytes(r: &mut impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut h = [0; 4];
     r.read_exact(&mut h)?;
     let len = u32::from_le_bytes(h) as usize;
@@ -14,7 +22,29 @@ pub fn read_frame(r: &mut impl Read, limit: usize) -> io::Result<Value> {
     }
     let mut buf = vec![0; len];
     r.read_exact(&mut buf)?;
-    serde_json::from_slice(&buf).map_err(io::Error::other)
+    Ok(buf)
+}
+/// The most an event of the helper's may take: a captured view's image
+/// (see `capture.rs`) may be large, every other event is small.
+pub fn event_limit(v: &Value) -> usize {
+    if v["op"] == "frame" {
+        MAX_FRAME
+    } else {
+        MAX_EVENT
+    }
+}
+/// One event of the helper's, held to its kind's limit (read by the mod).
+#[allow(dead_code)]
+pub fn read_event(r: &mut impl Read) -> io::Result<Value> {
+    let buf = read_bytes(r, MAX_FRAME)?;
+    let v: Value = serde_json::from_slice(&buf).map_err(io::Error::other)?;
+    if buf.len() > event_limit(&v) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid NUI frame length",
+        ));
+    }
+    Ok(v)
 }
 pub fn write_frame(w: &mut impl Write, v: &Value, limit: usize) -> io::Result<()> {
     let b = serde_json::to_vec(v)?;
@@ -100,5 +130,35 @@ mod test {
         assert!(path_ok("ui/assets/app.12-ab.js"));
         assert!(!route_ok("a/b"));
         assert!(route_ok("save.name"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(v: &Value) -> Vec<u8> {
+        let b = serde_json::to_vec(v).unwrap();
+        let mut out = (b.len() as u32).to_le_bytes().to_vec();
+        out.extend(b);
+        out
+    }
+
+    #[test]
+    fn only_an_image_may_be_a_large_event() {
+        let big = "x".repeat(MAX_EVENT);
+        let call = serde_json::json!({"op":"call","data":big});
+        let image = serde_json::json!({"op":"frame","png":big});
+        assert!(read_event(&mut raw(&call).as_slice()).is_err());
+        assert!(read_event(&mut raw(&image).as_slice()).is_ok());
+        let small = serde_json::json!({"op":"call","data":"x"});
+        assert_eq!(read_event(&mut raw(&small).as_slice()).unwrap(), small);
+        assert_eq!(event_limit(&image), MAX_FRAME);
+        assert_eq!(event_limit(&call), MAX_EVENT);
+    }
+
+    #[test]
+    fn the_stage_view_is_no_page_name() {
+        assert!(!name_ok(STAGE_VIEW));
     }
 }

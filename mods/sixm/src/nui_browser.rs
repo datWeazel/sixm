@@ -13,6 +13,7 @@ use std::{
     sync::mpsc::{self, Receiver, SyncSender, TrySendError},
     thread::{self, JoinHandle},
 };
+pub(crate) use wire::STAGE_VIEW;
 
 #[derive(Debug)]
 pub enum Event {
@@ -85,7 +86,7 @@ impl Browser {
             }
         });
         let reader = thread::spawn(move || {
-            while let Ok(v) = wire::read_frame(&mut out, wire::MAX_EVENT) {
+            while let Ok(v) = wire::read_event(&mut out) {
                 let Some(kind) = v["op"].as_str() else {
                     continue;
                 };
@@ -99,15 +100,29 @@ impl Browser {
                             .to_owned(),
                     },
                     "release_focus" => Event::ReleaseFocus,
-                    "stage" => Event::Stage {
-                        ok: v["ok"] == true,
-                        message: v["message"]
-                            .as_str()
-                            .unwrap_or("")
-                            .chars()
-                            .take(200)
-                            .collect(),
-                    },
+                    "stage" => {
+                        crate::nui_frames::stage(v["ok"] == true, generation);
+                        Event::Stage {
+                            ok: v["ok"] == true,
+                            message: v["message"]
+                                .as_str()
+                                .unwrap_or("")
+                                .chars()
+                                .take(200)
+                                .collect(),
+                        }
+                    }
+                    "frame" => {
+                        if v["hidden"] == true {
+                            crate::nui_frames::hidden(&resource, generation);
+                        } else if let Some(png) = v["png"].as_str()
+                            && let Ok(bytes) = STANDARD.decode(png)
+                        {
+                            let at = |i: usize| v["at"][i].as_i64().unwrap_or(0) as i32;
+                            crate::nui_frames::put(&resource, generation, (at(0), at(1)), &bytes);
+                        }
+                        continue;
+                    }
                     "ready" => Event::Ready {
                         resource,
                         generation,
@@ -194,6 +209,7 @@ impl Browser {
         {
             return Err("invalid or oversized NUI asset bundle".into());
         }
+        crate::nui_frames::mounted(name, generation);
         if name == crate::directory::OWNER && self.try_comp {
             self.try_comp = false;
             if let Ok(pane) = composition::Pane::start(generation, files) {
@@ -219,6 +235,7 @@ impl Browser {
             self.comp_fallback = None;
             return Ok(());
         }
+        crate::nui_frames::forget(name);
         self.send(json!({"op":"remove","name":name}))
     }
     pub fn message(&self, name: &str, data: &Value) -> Result<(), String> {
@@ -312,6 +329,7 @@ impl Browser {
 }
 impl Drop for Browser {
     fn drop(&mut self) {
+        crate::nui_frames::clear();
         drop(self.comp.take());
         let _ = self.tx.take();
         let (_, discard) = mpsc::sync_channel(1);

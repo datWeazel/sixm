@@ -69,6 +69,9 @@ fn register_class() -> Result<Vec<u16>, String> {
     Ok(c)
 }
 fn window(parent: HWND, class: &[u16]) -> Result<Owned, String> {
+    if crate::capture::enabled() {
+        return offscreen_window(class);
+    }
     let h = unsafe {
         CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_NOPARENTNOTIFY,
@@ -82,6 +85,32 @@ fn window(parent: HWND, class: &[u16]) -> Result<Owned, String> {
             1,
             1,
             parent,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        )
+    };
+    if h.is_null() {
+        Err(std::io::Error::last_os_error().to_string())
+    } else {
+        Ok(Owned(Window(h)))
+    }
+}
+/// A captured page's window: an unowned popup off screen, which the game
+/// never covers or shows.
+fn offscreen_window(class: &[u16]) -> Result<Owned, String> {
+    let (x, y) = crate::capture::OFF_SCREEN;
+    let h = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+            class.as_ptr(),
+            null(),
+            WS_POPUP | WS_CLIPCHILDREN,
+            x,
+            y,
+            1,
+            1,
+            null_mut(),
             null_mut(),
             GetModuleHandleW(null()),
             null(),
@@ -266,6 +295,7 @@ struct Page {
     /// the game's client area), and kept above the other pages when pinned.
     rect: Option<[f64; 4]>,
     pinned: bool,
+    capture: Option<crate::capture::Capture>,
 }
 type FailedHandler = Box<dyn Fn(&ICoreWebView2ProcessFailedEventArgs)>;
 fn harden(
@@ -461,7 +491,7 @@ fn make_page(
  let Ok(v)=serde_json::from_str::<Value>(req.body())else{return};let (Some(id),Some(route))=(v["id"].as_u64(),v["route"].as_str())else{return};
  if id==0||id>9_007_199_254_740_991||!wire::route_ok(route)||v["data"].to_string().len()>32768{return}
  let _=sender.try_send(json!({"op":"call","name":ipcname,"gen":generation,"id":id,"route":route,"data":v["data"]}));
- }).with_on_page_load_handler(move|e,url|{if matches!(e,PageLoadEvent::Finished)&&url==readyurl {let _=ready.try_send(json!({"op":"ready","name":readyname,"gen":generation}));}})
+ }).with_on_page_load_handler(move|e,url|{if matches!(e,PageLoadEvent::Finished)&&url==readyurl {let _=ready.try_send(json!({"op":"ready","name":readyname,"gen":generation,"capture":crate::capture::enabled()}));}})
  .build_as_child(&container.0).map_err(|e|e.to_string())?;
     let sender = ev.clone();
     let owner = name.clone();
@@ -474,6 +504,10 @@ fn make_page(
         }),
         false,
     )?;
+    let capture = crate::capture::enabled().then(|| {
+        crate::capture::Capture::prepare(&view);
+        crate::capture::Capture::default()
+    });
     view.load_url(&url).map_err(|e| e.to_string())?;
     Ok(Page {
         scale: if menu_page(&name) {
@@ -494,6 +528,7 @@ fn make_page(
         sz: None,
         rect: rect_of(&v["rect"]),
         pinned: v["pinned"] == true,
+        capture,
     })
 }
 fn resize_if_needed<T: PartialEq + Copy>(
@@ -546,6 +581,7 @@ struct Stage {
     /// The stock menus' zoom, given to their iframes (see `menu_page`).
     scale: Option<MenuScale>,
     zoom_sent: Option<f64>,
+    capture: Option<crate::capture::Capture>,
 }
 impl Stage {
     fn new(parent: HWND, class: &[u16], ev: &Emitter, attempt: u64) -> Result<Self, String> {
@@ -588,7 +624,7 @@ impl Stage {
             .with_on_page_load_handler(move |e, u| {
                 if matches!(e, PageLoadEvent::Finished) && u == url && !loaded.get() {
                     loaded.set(true);
-                    let _ = stage_ready.try_send(json!({"op":"stage","ok":true}));
+                    let _ = stage_ready.try_send(json!({"op":"stage","ok":true,"gen":attempt,"capture":crate::capture::enabled()}));
                 }
             })
             .build_as_child(&container.0)
@@ -605,6 +641,10 @@ impl Stage {
             }),
             true,
         )?;
+        let capture = crate::capture::enabled().then(|| {
+            crate::capture::Capture::prepare(&view);
+            crate::capture::Capture::default()
+        });
         view.load_url(&format!("{origin}/index.html"))
             .map_err(|e| e.to_string())?;
         let scale = MenuScale::new(&view.controller(), true);
@@ -625,6 +665,7 @@ impl Stage {
             focus_sent: None,
             scale,
             zoom_sent: None,
+            capture,
         })
     }
     /// Runs stage script in order; what comes before the stage document has loaded waits.
@@ -696,13 +737,19 @@ impl Stage {
             return;
         };
         let dims = (width.max(1), height.max(1));
+        // A captured stage is drawn by the mod; its window stays off screen.
+        let at = if self.capture.is_some() {
+            crate::capture::OFF_SCREEN
+        } else {
+            (0, 0)
+        };
         resize_if_needed(&mut self.sz, dims, || {
             let placed = unsafe {
                 SetWindowPos(
                     self.container.0.0,
                     null_mut(),
-                    0,
-                    0,
+                    at.0,
+                    at.1,
                     dims.0,
                     dims.1,
                     SWP_NOACTIVATE | SWP_NOZORDER,
@@ -749,23 +796,26 @@ impl Stage {
             .filter(|f| f.visible && (f.keyboard || f.cursor));
         let enabled = active && target.is_some();
         let keyboard = target.is_some_and(|f| f.keyboard);
-        unsafe {
-            EnableWindow(self.container.0.0, enabled.into());
-            if enabled {
-                SetWindowPos(
-                    self.container.0.0,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                );
-                if keyboard
-                    && (!self.enabled || self.focus_sent.as_ref().is_none_or(|s| s.0 != focus))
-                    && GetForegroundWindow() == game
-                {
-                    let _ = self.view.focus();
+        // A captured stage's window never takes the input: the mod hands it on.
+        if self.capture.is_none() {
+            unsafe {
+                EnableWindow(self.container.0.0, enabled.into());
+                if enabled {
+                    SetWindowPos(
+                        self.container.0.0,
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                    if keyboard
+                        && (!self.enabled || self.focus_sent.as_ref().is_none_or(|s| s.0 != focus))
+                        && GetForegroundWindow() == game
+                    {
+                        let _ = self.view.focus();
+                    }
                 }
             }
         }
@@ -892,6 +942,12 @@ fn resize(p: &mut Page, game: HWND, visible: bool) {
     };
     resize_if_needed(&mut p.sz, place, || {
         let (at, dims) = place;
+        // A captured page is drawn by the mod; its window stays off screen.
+        let at = if p.capture.is_some() {
+            crate::capture::OFF_SCREEN
+        } else {
+            at
+        };
         let placed = unsafe {
             SetWindowPos(
                 p.container.0.0,
@@ -927,6 +983,10 @@ fn resize(p: &mut Page, game: HWND, visible: bool) {
     }
 }
 fn apply_focus(p: &Page, game: HWND, active: bool) {
+    // A captured page takes no input: the game keeps the keys.
+    if p.capture.is_some() {
+        return;
+    }
     unsafe {
         EnableWindow(p.container.0.0, active.into());
         if active {
@@ -992,7 +1052,8 @@ pub fn run() -> Result<(), String> {
     thread::spawn(move || {
         let mut w = std::io::stdout().lock();
         while let Ok(v) = out.recv() {
-            if wire::write_frame(&mut w, &v, wire::MAX_EVENT).is_err() {
+            // Captured pages' images are larger than other events.
+            if wire::write_frame(&mut w, &v, wire::event_limit(&v)).is_err() {
                 break;
             }
         }
@@ -1291,6 +1352,26 @@ pub fn run() -> Result<(), String> {
             had_browser_focus = browser_focused;
             previously_active = active;
             last = Instant::now();
+        }
+        // Not before the stage has said it is up: the mod takes its images from then on.
+        if let Some(s) = &stage
+            && s.ready.get()
+            && let Some(capture) = &s.capture
+        {
+            capture.tick(
+                &s.view,
+                s.shown,
+                &ev,
+                wire::STAGE_VIEW,
+                stage_attempts,
+                (0, 0),
+            );
+        }
+        for (n, p) in &pages {
+            if let Some(capture) = &p.capture {
+                let at = p.sz.map_or((0, 0), |(at, _)| at);
+                capture.tick(&p.view, p.shown, &ev, n, p.generation, at);
+            }
         }
         thread::sleep(Duration::from_millis(8));
     }

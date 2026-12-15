@@ -62,6 +62,7 @@ mod live_pause;
 mod nui;
 #[cfg(windows)]
 mod nui_browser;
+mod nui_frames;
 mod objects;
 mod outfit;
 mod fivem;

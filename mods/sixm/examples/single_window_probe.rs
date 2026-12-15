@@ -9,6 +9,10 @@ mod menu_assets;
 #[cfg(windows)]
 #[path = "../src/nui_browser.rs"]
 mod nui_browser;
+#[cfg(windows)]
+#[path = "../src/nui_frames.rs"]
+#[allow(dead_code)]
+mod nui_frames;
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {

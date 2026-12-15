@@ -181,6 +181,23 @@ mod install don't need a separate download. Never package a production NUI
 release without building the helper first. An ordinary developer build without
 the env variable intentionally doesn't launch a separate executable.
 
+## Linux (Proton/Wine)
+
+Under Wine a page's child window cannot be seen over the game: the game's
+Vulkan output covers it, and without DirectComposition its background is not
+transparent. There the helper renders each view (the shared stage, the
+console and the server browser) in a window off screen, reads its pixels
+through the DevTools protocol (`Page.captureScreenshot`, with a transparent
+background) and sends them to the mod as PNG, with where the view lies in the
+game's window; the mod draws them with egui under its own interface, the
+stage below the others. A view is captured up to 30 times a second while it
+changes, and less often, down to twice a second, while it stays the same.
+
+Captured pages take no input yet: the game keeps mouse and keyboard.
+
+The helper finds Wine itself. `SIXM_NUI_CAPTURE=1` turns capturing on
+elsewhere (to try it on Windows), `SIXM_NUI_CAPTURE=0` turns it off.
+
 ## FiveM compatibility
 
 The intended compatibility surface is full-screen browser resources with JSON
