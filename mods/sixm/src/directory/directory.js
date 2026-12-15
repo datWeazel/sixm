@@ -37,7 +37,8 @@ function back() {
 function active() { return ui.visible.find(s => s.id === ui.selected); }
 function buttons() {
   const s = active(), m = ui.model;
-  $('join').disabled = ui.pending || !s || !s.compatible || m.joining;
+  // The server the game is in can always be left.
+  $('join').disabled = ui.pending || !s || !s.connected && (!s.compatible || m.joining);
   $('switchMode').disabled = ui.pending;
   $('refresh').disabled = ui.pending || !m || m.reading;
   $('saveName').disabled = ui.pending || !!m?.joining;
@@ -59,10 +60,10 @@ function renderSelection() {
   $('fill').style.width=(s&&s.capacity>0?Math.min(100,100*s.players/s.capacity):0)+'%';
   const tags=$('tags');tags.replaceChildren();for(const tag of s?.tags||[]){const t=document.createElement('span');t.textContent=tag;tags.append(t);}
   const switchNeeded = !!(s && m.switches?.[s.mode]);
-  const showSwitch=switchNeeded && m.confirm===s.id;
+  const showSwitch=switchNeeded && m.confirm===s.id && !s.connected;
   hide('switchMode', !showSwitch);
   hide('switchHint', !switchNeeded);
-  $('join').firstChild.nodeValue=m.joining?'Connecting… ':showSwitch?'Mode switch required ':switchNeeded?'Review mode switch ':'Join server ';
+  $('join').firstChild.nodeValue=s?.connected?(m.joining?'Cancel join ':'Disconnect '):m.joining?'Connecting… ':showSwitch?'Mode switch required ':switchNeeded?'Review mode switch ':'Join server ';
   hide('join', !!showSwitch);
   buttons();
 }
@@ -155,7 +156,7 @@ $('close').onclick=()=>action('close');$('cancelName').onclick=back;
 $('guideOpen').onclick=()=>guide(shell.current()!=='guide');
 $('settingsOpen').onclick=()=>action('settings');
 $('guideBack').onclick=()=>guide(false);
-$('join').onclick=()=>{const s=active();if(s)void action('join',{id:s.id});};
+$('join').onclick=()=>{const s=active();if(s)void action(s.connected?'disconnect':'join',{id:s.id});};
 $('switchMode').onclick=()=>{const s=active();if(s)void action('switch',{id:s.id});};
 $('character').oninput=()=>{
   ui.nameError='';

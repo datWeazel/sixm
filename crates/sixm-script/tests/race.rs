@@ -1555,6 +1555,31 @@ fn the_start_waits_for_racers_still_getting_into_their_cars() {
 }
 
 #[test]
+fn no_one_joins_while_the_start_waits_for_racers() {
+    let vm = server();
+    vm.load("p", "saved.races = {airport = {points = {{0, 0, 0}, {0, 100, 0}}, hour = 12, minute = 0}}").unwrap();
+    vm.load("m", "at(2, 3, 2)").unwrap();
+    open(&vm, 2, "airport");
+    vm.load("m", "at(3, 500, 500)").unwrap();
+    run(&vm, 3, "join");
+    tick(&vm, 1.0);
+    let open_race = |vm: &Vm| vm.eval("local s = sent_named('race:starts') return s[#s][4]").unwrap();
+    assert_eq!(open_race(&vm), json!("airport"));
+    // The lobby closes and the start waits for P3: the race takes no one else.
+    tick(&vm, 60.0);
+    assert_eq!(last_said(&vm, 2), "Waiting up to 20 seconds for 1 racer to get into their car.");
+    assert_eq!(open_race(&vm), json!(false));
+    vm.load("p", "people[7] = {name = 'P7', key = 'k7', zone = 0, pos = {x = 0, y = 0, z = 0}}").unwrap();
+    run(&vm, 7, "join");
+    assert_eq!(last_said(&vm, 7), "This race is no longer taking racers. Wait for the next one.");
+    let errors = vm.fire_net("race:open", Some(7), &[json!("airport")]);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(last_said(&vm, 7), "This race is no longer taking racers. Wait for the next one.");
+    // P7 stays in the rest of the world.
+    assert_eq!(vm.eval("return people[7].zone").unwrap(), json!(0));
+}
+
+#[test]
 fn the_start_waits_no_longer_than_twenty_seconds() {
     let vm = server();
     vm.load("p", "saved.races = {airport = {points = {{0, 0, 0}, {0, 100, 0}}, hour = 12, minute = 0}}").unwrap();

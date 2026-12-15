@@ -55,6 +55,21 @@ from a live player command, and for admin moves: `tp` (the destination's id in
 reason, `"<id> force"` to move an admin too) and `tp_group` (`"force"` in
 reason for the same). Reserve `moderation:move` for server replies.
 
+A move is only a request: the moved player's own game makes it, or refuses.
+The server tells the admin how each ended, from where it sees the player:
+`Moved #20 to #30.` once they are near the spot (40 m; 80 m from a group's
+centre), `#20 is already at #30.` if they were that near when asked (being
+seen there proves nothing), `#20 didn't arrive.` after 20 seconds,
+`#20 left before arriving.`,
+or `#20 couldn't move: <reason>.` when their game says no with
+`moderation:refused`. A group is told once, as `Moved 18 of 20; 2 didn't
+arrive.` An older game says nothing when it refuses, so the server falls back
+to the position check and the 20 seconds. Reserve `moderation:refused` for the
+game's own refusals: a game sends it with one string (its reason, shown to the
+admin as one short line), and only the player asked can settle their own move:
+the newest one, when they wait on a group's and a single one. Each game's
+first two refusals in a second count; the rest are dropped.
+
 A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` and `car`: `{object, driver}` for the shared car their game says they are in (`driver` true while they drive it), or false for none. `car` is nil on older servers and in `player_joined`/`player_left`. Keep the key private. IDs and zone numbers are unsigned 32-bit integers. Use the server's own checks for permissions and zone policy, not client UI.
 
 | Function | Arguments | Result and limits | Example |
@@ -63,8 +78,9 @@ A server player has `id`, `name`, `key`, `zone` and, when known, `pos={x,y,z}` a
 | `player` | `id` | Player record or nil. | `player(id)` |
 | `net.emit` | `target, name, ...` | Void. One player, or all for negative targets (use -1). No delivery receipt. | `net.emit(id, "demo:count", 2)` |
 | `notice` | `id, text` | Void. Server notice to one player. | `notice(id, "Saved")` |
-| `moderate` | `src, action, id, reason, ticket?` | Only in moderation. Session-checked kick, list, confirm, ban, bans, unban or whitelist (id 0, arguments in reason). Returns reply text. | `moderate(src, "kick", id, "Session ended")` |
-| `step_move_group` | `enabled` | Only in moderation. Advances a queued group move if it is time and the admin and destination are still eligible. Returns whether there are more requests to process. | `step_move_group(moves == "admin")` |
+| `moderate` | `src, action, id, reason, ticket?` | Only in moderation. Session-checked kick, list, confirm, ban, bans, unban or whitelist (id 0, arguments in reason). From the server window (src 0), ban with id 0 and ticket `fluxer:<id>` bans that Fluxer account. Returns reply text. | `moderate(src, "kick", id, "Session ended")` |
+| `step_move_group` | `enabled` | Only in moderation. Advances a queued group move if it is time and the admin and destination are still eligible. Also settles every move asked of a game (arrived, refused, gone or late) and tells the admin. Returns whether anything is still to process. | `step_move_group(moves == "admin")` |
+| `move_refused` | `src, reason` | Only in moderation. A game's refusal of the move it was asked for (`reason` is its own text, shown plainly and shortened). Settles that player's pending move and tells the admin; does nothing when none is pending for `src`. | `move_refused(src, reason)` |
 | `kick` | `id, reason?` | Boolean success. Default reason `kicked`. | `kick(id, "Session ended")` |
 | `is_admin` | `id` | Boolean: console or current player's key in the admin set. | `is_admin(id)` |
 | `chat.admin_tag` | none | Only in chat. `[admin_tag]` from server.toml: `{enabled, text, color={r,g,b}, brackets, bold, colours, length}`, with `colours` the names a tag's colour may be given by and `length` the longest word. | `chat.admin_tag().text` |

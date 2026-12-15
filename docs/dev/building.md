@@ -1,6 +1,6 @@
 # Build and test
 
-Use a Windows x64 MSVC developer shell (Visual Studio C++ build tools) with Rust installed through rustup. Start at the repository root. [rust-toolchain.toml](../../rust-toolchain.toml) selects Rust 1.98.1, the Windows x64 MSVC target, rustfmt and Clippy. The [workspace](../../Cargo.toml) declares edition 2024 and a 1.88 minimum; use the pinned toolchain for parity.
+Use a Windows x64 MSVC developer shell (Visual Studio C++ build tools) with Rust installed through rustup. Start at the repository root. [rust-toolchain.toml](../../rust-toolchain.toml) selects Rust 1.98.1, the Windows x64 MSVC target, rustfmt and Clippy. The [workspace](../../Cargo.toml) declares edition 2024 and a 1.89 minimum; use the pinned toolchain for parity.
 
 ```powershell
 rustup show

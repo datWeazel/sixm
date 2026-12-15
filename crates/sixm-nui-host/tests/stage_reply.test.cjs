@@ -11,7 +11,9 @@ const vm = require('node:vm');
 function stage() {
   const listeners = [], sent = [], ports = [];
   const frameWindow = {postMessage: (_m, _o, [port]) => ports.push(port)};
-  const el = () => ({style: {}, setAttribute() {}, remove() {}, focus() {}, contentWindow: frameWindow});
+  const focused = [];
+  const el = () => ({style: {}, setAttribute() {}, remove() {}, focus() { focused.push(this); document.activeElement = this; },
+    blur() { document.activeElement = document.body; }, contentWindow: frameWindow});
   const window = {
     addEventListener: (t, f) => t === 'message' && listeners.push(f),
     ipc: {postMessage: (s) => sent.push(JSON.parse(s))},
@@ -28,7 +30,7 @@ function stage() {
     port.onmessage = ({data}) => got.push(data);
     return {port, got, call: (id, route) => port.postMessage({t: 'call', id, route, data: null})};
   };
-  return {s, sent, hello, ports};
+  return {s, sent, hello, ports, focused, document};
 }
 const tick = () => new Promise((r) => setTimeout(r, 20));
 const calls = (sent) => sent.filter((m) => m.op === 'call');
@@ -72,4 +74,36 @@ test('a page that is never answered keeps a bounded list', async (t) => {
   s.reply('alpha', 7, all.at(-1).id, 'kept');
   await tick();
   assert.deepStrictEqual(page.got, [{t: 'reply', id: 300, data: 'kept'}]);
+});
+
+test('a page is told once when it gets the keys, to focus what it asked for', async (t) => {
+  const {s, hello, ports} = stage();
+  t.after(() => { for (const p of ports) p.close(); });
+  const page = hello();
+  const focus = () => page.got.filter((m) => m.t === 'focus').length;
+  s.focus('alpha', false, true); // the mouse only
+  s.focus('alpha', true, false); // the game isn't in front
+  await tick();
+  assert.strictEqual(focus(), 0);
+  s.focus('alpha', true, true);
+  s.focus('alpha', true, true); // nothing changed
+  await tick();
+  assert.strictEqual(focus(), 1);
+  s.focus('', false, false);
+  s.focus('alpha', true, true); // opened again
+  await tick();
+  assert.strictEqual(focus(), 2);
+});
+
+test('a frame that has the focus already is not focused again', async (t) => {
+  const {s, hello, ports, focused, document} = stage();
+  t.after(() => { for (const p of ports) p.close(); });
+  hello();
+  s.focus('alpha', true, true);
+  assert.strictEqual(focused.length, 1, 'the frame is focused when it gets the keys');
+  s.focus('', false, false);
+  const frame = focused[0];
+  document.activeElement = frame; // the view gave the focus back to the frame
+  s.focus('alpha', true, true);
+  assert.strictEqual(focused.length, 1, 'refocusing it would send the page to its body');
 });

@@ -1,6 +1,6 @@
 # Working notes by status
 
-At `fd1c37c` ([build 185](../../mods/sixm/src/update.rs), [protocol 11](../../crates/larp-net/src/proto.rs)), these are the places to start.
+At `bf691ce` ([build 192](../../mods/sixm/src/update.rs), [protocol 11](../../crates/larp-net/src/proto.rs)), these are the places to start.
 Old line numbers, engine observations, test totals and measurements belong to their original builds. They are not current test results.
 
 ## Still useful

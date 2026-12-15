@@ -1138,7 +1138,7 @@ pub fn tick(m: &Mod) {
                 client.emit("sixm:mode", vec![story.into()]);
                 // Welcome can still contain free roam peers until the server moves us.
                 story_notice = story.then(Instant::now);
-                crate::stats::event(format!("ev=join build={} runner={}", crate::update::BUILD, crate::stats::runner()));
+                crate::stats::event(format!("ev=join build={} runner={} update={}", crate::update::BUILD, crate::stats::runner(), crate::update::health(m)));
                 for line in crate::ending::joined(client.farewell()) {
                     crate::stats::event(line);
                 }
@@ -1469,6 +1469,13 @@ pub fn record(m: &Mod, what: &str) -> Result<String, String> {
 pub fn has_client() -> bool { net().client.is_some() }
 
 pub fn joined() -> bool { net().client.as_ref().is_some_and(Client::joined) }
+
+/// The server we are in, or joining or trying again ([`disconnect`] leaves
+/// it): its address, and the fingerprint its certificate is checked against.
+pub fn destination() -> Option<(String, Option<String>)> {
+    let n = net();
+    n.server.clone().map(|server| (server, n.pin.clone()))
+}
 
 // Same origin as outgoing player states. Never re-lock NET from the resource tick.
 pub(crate) fn sample_clock() -> u32 {

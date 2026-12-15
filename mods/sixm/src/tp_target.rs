@@ -92,53 +92,16 @@ pub(super) fn group_slot(centre: [f32; 3], seen: [f32; 3], age: Duration, slot: 
 }
 
 /// How many players a group can place (`GROUP_LIMIT` in larp-net).
-pub(crate) const GROUP_SLOTS: u8 = 250;
-/// The rings of builds up to 191, kept exactly: slots 0 to 63 land in the same
-/// spot on every build, so a group of old and new games never shares one. The
-/// server gives older games only these (`OLD_GROUP_SLOTS` in larp-net). Cars
-/// have over 12 m between them.
-const OLD_RINGS: [(u16, f32); 4] = [(6, 16.0), (12, 29.0), (18, 42.0), (28, 55.0)];
-/// How far apart (m) the slots past the old rings are, along a ring and
-/// between rings: an admin's move takes everybody out of their car, so all
-/// arrive on foot.
-const SLOT_SPACING: f32 = 5.0;
-/// The first ring past the old ones (m).
-const NEXT_RING: f32 = 60.0;
+pub(crate) const GROUP_SLOTS: u8 = larp_net::group_slots::GROUP_SLOTS;
 
-/// The slot's place around the locally seen target, the nearest ring first.
-/// Slots 0 to 63 as builds up to 191 lay them out; the last of
-/// [`GROUP_SLOTS`] is 70 m out.
+/// The slot's place around the locally seen target, the nearest ring first
+/// ([`larp_net::group_slots::group_offset`]).
 pub(super) fn group_destination(pos: [f32; 3], age: Duration, slot: u8) -> Result<[f32; 3], String> {
-    if slot >= GROUP_SLOTS {
+    let Some([dx, dy]) = larp_net::group_slots::group_offset(slot) else {
         return Err("Invalid group landing slot.".into());
-    }
-    let mut at = u16::from(slot);
-    let mut ring = None;
-    for (count, radius) in OLD_RINGS {
-        if at < count {
-            ring = Some((count, radius));
-            break;
-        }
-        at -= count;
-    }
-    let (count, radius) = match ring {
-        Some(r) => r,
-        None => {
-            let mut radius = NEXT_RING;
-            loop {
-                let count = (std::f32::consts::TAU * radius / SLOT_SPACING) as u16;
-                if at < count {
-                    break (count, radius);
-                }
-                at -= count;
-                radius += SLOT_SPACING;
-            }
-        }
     };
     let [x, y, z] = destination(pos, age, 0.0)?;
-    let angle = f32::from(at) * std::f32::consts::TAU / f32::from(count);
-    let (dy, dx) = angle.sin_cos();
-    let offset = [x + radius * dx, y + radius * dy, z];
+    let offset = [x + dx, y + dy, z];
     if !offset.iter().all(|n| n.is_finite() && n.abs() < 100_000.0) {
         return Err("No usable group landing slot.".into());
     }

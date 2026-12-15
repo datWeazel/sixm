@@ -13,7 +13,13 @@ pub(super) const WARNING: &str = "WARNING: Cannot read the ban list. Saved bans 
 #[serde(deny_unknown_fields)]
 struct Row {
     number: u32,
+    /// Empty only in a ban of a Fluxer account alone, from the console.
+    #[serde(default)]
     key: String,
+    /// The Fluxer account the player had proved when banned: digits. Not
+    /// in files from before accounts were banned, nor in invitations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fluxer: Option<String>,
     name: String,
     by: String,
     unix: u64,
@@ -74,12 +80,31 @@ impl Bans {
                 None => Records::default(),
             };
             let mut previous = 0;
-            let mut keys = std::collections::HashSet::new();
+            let (mut keys, mut accounts) = (
+                std::collections::HashSet::new(),
+                std::collections::HashSet::new(),
+            );
             for r in &records.rows {
-                if r.number <= previous || r.number > records.last || r.key.len() != 64
-                    || !r.key.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
-                    || !keys.insert(&r.key) || r.name != clean(&r.name, 32) || r.by != clean(&r.by, 48)
-                    || r.reason.trim().is_empty() || r.reason != clean(&r.reason, 160) { return Err(()) }
+                let keyed = !r.key.is_empty();
+                if r.number <= previous
+                    || r.number > records.last
+                    || (keyed && r.key.len() != 64)
+                    || !r
+                        .key
+                        .bytes()
+                        .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                    || (keyed && !keys.insert(&r.key))
+                    || (!keyed && r.fluxer.is_none())
+                    || r.fluxer
+                        .as_ref()
+                        .is_some_and(|id| !crate::fluxer::valid_id(id) || !accounts.insert(id))
+                    || r.name != clean(&r.name, 32)
+                    || r.by != clean(&r.by, 48)
+                    || r.reason.trim().is_empty()
+                    || r.reason != clean(&r.reason, 160)
+                {
+                    return Err(());
+                }
                 previous = r.number;
             }
             Ok(Self { records, path: Some(path.clone()), original: Arc::new(Mutex::new(original)), ..Self::default() })
@@ -88,18 +113,69 @@ impl Bans {
     }
 
     pub fn check(&self, key: &str) -> Result<(), String> {
-        if let Some(r) = self.records.rows.iter().find(|r| r.key == key) {
-            return Err(format!("Banned: {}", r.reason));
+        self.check_signed(key, None)
+    }
+
+    /// Refuses `key`, or Fluxer account `fluxer`. Pass an account only where
+    /// the server checked the player's pass for it.
+    pub fn check_signed(&self, key: &str, fluxer: Option<&str>) -> Result<(), String> {
+        match self.row(key, fluxer) {
+            Some(r) => Err(format!("Banned: {}", r.reason)),
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    /// The number of the ban that already holds `key` or account `fluxer`.
+    pub fn holding(&self, key: &str, fluxer: Option<&str>) -> Option<u32> {
+        self.row(key, fluxer).map(|r| r.number)
+    }
+
+    fn row(&self, key: &str, fluxer: Option<&str>) -> Option<&Row> {
+        self.records.rows.iter().find(|r| {
+            (!r.key.is_empty() && r.key == key)
+                || (fluxer.is_some() && r.fluxer.as_deref() == fluxer)
+        })
     }
 
     pub fn add(&mut self, key: String, name: &str, by: &str, reason: &str) -> Option<u32> {
-        if self.check(&key).is_err() || reason.trim().is_empty() || reason != clean(reason, 160) { return None }
+        self.add_signed(key, None, name, by, reason)
+    }
+
+    /// Adds a row for `key` and the Fluxer account `fluxer` (digits). The
+    /// key may be empty when there is an account.
+    pub fn add_signed(
+        &mut self,
+        key: String,
+        fluxer: Option<String>,
+        name: &str,
+        by: &str,
+        reason: &str,
+    ) -> Option<u32> {
+        if (key.is_empty() && fluxer.is_none())
+            || fluxer
+                .as_deref()
+                .is_some_and(|id| !crate::fluxer::valid_id(id))
+            || self.check_signed(&key, fluxer.as_deref()).is_err()
+            || reason.trim().is_empty()
+            || reason != clean(reason, 160)
+        {
+            return None;
+        }
         let number = self.records.last.checked_add(1)?;
         self.records.last = number;
-        let unix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        self.records.rows.push(Row { number, key, name: clean(name, 32), by: clean(by, 48), unix, reason: reason.into() });
+        let unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        self.records.rows.push(Row {
+            number,
+            key,
+            fluxer,
+            name: clean(name, 32),
+            by: clean(by, 48),
+            unix,
+            reason: reason.into(),
+        });
         self.dirty = true;
         Some(number)
     }
@@ -118,7 +194,18 @@ impl Bans {
         let mut page = self.records.rows.iter().filter(|r| r.number > after);
         let mut last = after;
         for r in page.by_ref().take(5) {
-            lines.push(format!("Ban {}: {}, on {} by {}: {}", r.number, r.name, date(r.unix), r.by, r.reason));
+            let who = match (r.name.as_str(), &r.fluxer) {
+                ("", Some(id)) => format!("fluxer:{id}"),
+                (name, Some(id)) => format!("{name} (fluxer:{id})"),
+                (name, None) => name.into(),
+            };
+            lines.push(format!(
+                "Ban {}: {who}, on {} by {}: {}",
+                r.number,
+                date(r.unix),
+                r.by,
+                r.reason
+            ));
             last = r.number;
         }
         if last == after { lines.push(if after == 0 { "Nobody is banned." } else { "No more bans." }.into()) }
@@ -197,6 +284,111 @@ mod tests {
         fs::create_dir(&path).unwrap();
         assert!(Bans::open(path.clone()).broken);
         fs::remove_dir(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn a_ban_holds_a_fluxer_account() {
+        let dir = std::env::temp_dir().join(format!(
+            "moderation-fluxer-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("bans.json");
+        let (a, b, c) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+        // A file from before accounts were banned still loads and holds.
+        let old = format!(
+            r#"{{"last":1,"rows":[{{"number":1,"key":"{a}","name":"old","by":"console","unix":0,"reason":"old reason"}}]}}"#
+        );
+        fs::write(&path, &old).unwrap();
+        let mut bans = Bans::open(path.clone());
+        assert!(!bans.broken);
+        assert_eq!(
+            bans.check_signed(&a, Some("42")),
+            Err("Banned: old reason".into())
+        );
+        assert!(bans.check_signed(&b, Some("42")).is_ok());
+        // Banned with account 42: any key signed in with 42 is refused.
+        assert_eq!(
+            bans.add_signed(b.clone(), Some("42".into()), "sam", "console", "cheating"),
+            Some(2)
+        );
+        assert_eq!(
+            bans.check_signed(&c, Some("42")),
+            Err("Banned: cheating".into())
+        );
+        assert!(bans.check_signed(&c, Some("43")).is_ok() && bans.check_signed(&c, None).is_ok());
+        assert!(bans.check(&b).is_err(), "the key too, without the account");
+        // An account alone, from the console.
+        assert_eq!(
+            bans.add_signed(String::new(), Some("44".into()), "", "console", "spam"),
+            Some(3)
+        );
+        assert!(bans.check_signed(&c, Some("44")).is_err() && bans.check("").is_ok());
+        for (key, fluxer) in [
+            (String::new(), None),
+            (c.clone(), Some("x1".to_owned())),
+            (c.clone(), Some("42".to_owned())),
+        ] {
+            assert_eq!(bans.add_signed(key, fluxer, "", "console", "reason"), None);
+        }
+        let list = bans.list(0).join("\n");
+        assert!(
+            list.contains("Ban 1: old, on")
+                && list.contains("Ban 2: sam (fluxer:42)")
+                && list.contains("Ban 3: fluxer:44"),
+            "{list}"
+        );
+        bans.save().unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            saved.matches("fluxer").count(),
+            2,
+            "rows without an account are written as before"
+        );
+        let bans = Bans::open(path.clone());
+        assert!(
+            !bans.broken
+                && bans.check_signed(&c, Some("42")).is_err()
+                && bans.check_signed(&c, Some("44")).is_err()
+        );
+        // Accounts are digits, once each, and a row has a key or an account.
+        let row = |n: u32, key: &str, fluxer: &str| {
+            format!(
+                r#"{{"number":{n},"key":"{key}","name":"","by":"","unix":0,"reason":"r"{fluxer}}}"#
+            )
+        };
+        for bad in [
+            row(1, &a, r#","fluxer":"4x""#),
+            row(1, &a, r#","fluxer":"""#),
+            row(1, "", ""),
+            format!(
+                "{},{}",
+                row(1, &a, r#","fluxer":"7""#),
+                row(2, &b, r#","fluxer":"7""#)
+            ),
+        ] {
+            fs::write(&path, format!(r#"{{"last":2,"rows":[{bad}]}}"#)).unwrap();
+            assert!(Bans::open(path.clone()).broken, "{bad}");
+        }
+        fs::write(
+            &path,
+            format!(
+                r#"{{"last":1,"rows":[{}]}}"#,
+                row(1, "", r#","fluxer":"7""#)
+            ),
+        )
+        .unwrap();
+        assert!(
+            Bans::open(path.clone())
+                .check_signed(&a, Some("7"))
+                .is_err()
+        );
+        fs::remove_file(&path).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 }

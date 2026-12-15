@@ -62,6 +62,35 @@ fn join_asked(m: &Mod, server: &Listed, signed_in: bool) {
     }
 }
 
+/// The server the game is in, or is joining ([`net::destination`]), as the
+/// browsers mark it.
+fn connected(at: &Option<(String, Option<String>)>) -> Option<crate::ui::list::Connected<'_>> {
+    at.as_ref()
+        .map(|(address, pin)| crate::ui::list::Connected {
+            address,
+            pin: pin.as_deref(),
+        })
+}
+
+fn is_current(at: &Option<(String, Option<String>)>, server: &Listed) -> bool {
+    connected(at).is_some_and(|c| c.is(&server.listing.fingerprint, &server.join))
+}
+
+/// Leaves the server from the browser, as the console's `disconnect` does.
+fn leave(m: &Mod) {
+    // A join under way ends here, not later as one that got no answer.
+    let cancelled = with(|s| s.joining.is_some());
+    with(State::forget_join);
+    if net::disconnect_and_clear(m) {
+        let note = if cancelled {
+            "Join cancelled. Pick a server to join."
+        } else {
+            "Disconnected. Pick a server to join."
+        };
+        with(|s| s.note = Some((note.into(), Tone::Good)));
+    }
+}
+
 pub(crate) fn unset_name(name: &str) -> bool {
     let name = name.trim();
     name.is_empty()
@@ -491,6 +520,7 @@ fn directory_text(s: &str, limit: usize) -> String {
 }
 fn directory_model(m: &Mod, servers: &[Listed], reading: bool, error: bool) -> serde_json::Value {
     use serde_json::json;
+    let at = net::destination();
     let found: Vec<_> = servers.iter().take(DIRECTORY_LIMIT).map(|s| {
         let (mode, name) = mode(&s.listing.name);
         json!({
@@ -501,6 +531,7 @@ fn directory_model(m: &Mod, servers: &[Listed], reading: bool, error: bool) -> s
             "mode": match mode { Some(true) => "story", Some(false) => "free", _ => "other" },
             "players": s.listing.occupancy(), "capacity": s.listing.max_players,
             "compatible": s.listing.version == larp_net::proto::VERSION,
+            "connected": is_current(&at, s),
         })
     }).collect();
     let (setup, note, joining, confirmed) = with(|s| {
@@ -644,6 +675,10 @@ fn browser_calls(m: &Mod, servers: &[Listed]) {
                 } else {
                     Err("That server is no longer listed. Try refreshing.")
                 }
+            }
+            "disconnect" if !wants_text() => {
+                leave(m);
+                Ok(())
             }
             "switch" if !wants_text() => {
                 if let Some(s) = server().filter(|s| with(|st| st.confirm.as_ref() == Some(&s.key)))
@@ -941,7 +976,11 @@ pub fn tick(m: &Mod) {
     if (keys::pressed(m,keys::Action::Accept))
         && let Some(server) = servers.get(with(|s| s.at))
     {
-        choose(m, server);
+        if is_current(&net::destination(), server) {
+            leave(m);
+        } else {
+            choose(m, server);
+        }
     }
     // Switching mode has a key of its own: pressing join twice (A is also
     // sprint, and the list opens by itself) changed it unasked.
@@ -1214,6 +1253,7 @@ pub(crate) fn rgb(tone: Tone) -> [u8; 3] {
 fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
     use crate::ui::browser::{Action, Naming, Pad, View};
     let name = net::name(m);
+    let destination = net::destination();
     // No browsing under the default name: it is asked for first.
     if unset_name(&name) && with(|s| s.setup.is_none() && s.joining.is_none()) {
         set_setup(m, None, None);
@@ -1265,6 +1305,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
             failed: fluxer.failed.as_deref(),
             name_fits: fluxer.username.as_deref().is_some_and(|u| valid_name(u) && u != name),
         },
+        connected: connected(&destination),
     };
     let listed = |key: &str| servers.iter().find(|s| s.key == key);
     // Back from Fluxer, with a server waiting to be joined. A join that
@@ -1298,6 +1339,7 @@ fn egui_tick(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) 
                     choose(m, server);
                 }
             }
+            Action::Disconnect => leave(m),
             Action::Switch(key) => {
                 if let Some(server) = listed(&key).filter(|s| with(|st| st.confirm.as_ref() == Some(&s.key))) {
                     return switch(m, server);
@@ -1575,6 +1617,7 @@ pub fn resume(m: &Mod, server: &Listed) {
 
 fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
     let (at, joining, note) = with(|s| (s.at, s.joining.clone(), s.note.clone()));
+    let destination = net::destination();
     let mut p = Panel::new(COLUMNS);
     let online: usize = servers.iter().map(|s| s.listing.occupancy()).sum();
     let count = format!("{} servers  {online} playing", servers.len());
@@ -1638,6 +1681,10 @@ fn draw(m: &Mod, servers: &[Listed], reading: bool, error: Option<String>) {
         let band = if here { Band::Selected } else { Band::Plain };
         let end = if old {
             "OTHER VERSION".to_owned()
+        } else if here && is_current(&destination, s) && joining.is_some() {
+            "ENTER to cancel join".to_owned()
+        } else if here && is_current(&destination, s) {
+            "ENTER to disconnect".to_owned()
         } else if here {
             "ENTER to join".to_owned()
         } else {

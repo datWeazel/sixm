@@ -83,8 +83,15 @@ impl Whitelist {
         self.policy.on || self.pending == Some(true)
     }
 
-    pub(in crate::server) fn admit(&mut self, bans: &Bans, key: &str, name: &str, admin: bool) -> Result<(), String> {
-        bans.check(key)?;
+    pub(in crate::server) fn admit(
+        &mut self,
+        bans: &Bans,
+        key: &str,
+        fluxer: Option<&str>,
+        name: &str,
+        admin: bool,
+    ) -> Result<(), String> {
+        bans.check_signed(key, fluxer)?;
         let p = &self.policy;
         if admin || !self.requires_identity() { return Ok(()) }
         if !p.unknown && !p.list.broken && p.list.records.rows.iter().any(|r| r.key == key) { return Ok(()) }
@@ -207,44 +214,47 @@ mod tests {
         let (a, b) = ("a".repeat(64), "b".repeat(64));
         let mut bans = Bans::default();
         let mut w = Whitelist::open(&base);
-        assert!(w.admit(&bans, &b, "", false).is_ok());
+        assert!(w.admit(&bans, &b, None, "", false).is_ok());
         let next = w.command("add #1", [(1, &a[..], "test", true)].into_iter()).unwrap();
-        assert!(w.admit(&bans, &b, "", false).is_ok());
+        assert!(w.admit(&bans, &b, None, "", false).is_ok());
         w.finish(next.save());
         change(&mut w, "remove 1", &a);
         assert!(change(&mut w, "on", &a).contains("Added 1"));
         let mut w = Whitelist::open(&base);
-        assert!(w.admit(&bans, &a, "", false).is_ok());
-        assert!(w.admit(&bans, &b, "", true).is_ok());
-        assert_eq!(w.admit(&bans, &b, "one\n", false), Err(DENIED.into()));
+        assert!(w.admit(&bans, &a, None, "", false).is_ok());
+        assert!(w.admit(&bans, &b, None, "", true).is_ok());
+        assert_eq!(w.admit(&bans, &b, None, "one\n", false), Err(DENIED.into()));
         let refused = w.command("refused", std::iter::empty()).err().unwrap().join("");
         assert!(refused.contains("r1: one (") && !refused.contains(&b));
         change(&mut w, "add r1", &a);
-        assert!(w.admit(&bans, &b, "", false).is_ok());
+        assert!(w.admit(&bans, &b, None, "", false).is_ok());
         assert!(change(&mut w, "remove 2", &a).contains("stay until"));
-        assert!(w.admit(&bans, &a, "", false).is_err());
+        assert!(w.admit(&bans, &a, None, "", false).is_err());
         bans.add(b.clone(), "", "", "reason").unwrap();
-        assert_eq!(w.admit(&bans, &b, "", true), Err("Banned: reason".into()));
+        assert_eq!(
+            w.admit(&bans, &b, None, "", true),
+            Err("Banned: reason".into())
+        );
         change(&mut w, "off", &a);
         let mut w = Whitelist::open(&base);
-        assert!(w.admit(&bans, &a, "", false).is_ok());
+        assert!(w.admit(&bans, &a, None, "", false).is_ok());
         change(&mut w, "on", &a);
         let file = dir.join("whitelist.json");
         let switch = dir.join("whitelist-enabled.json");
         fs::write(&switch, b"bad").unwrap();
         let mut unknown = Whitelist::open(&base);
         assert!(unknown.warning().is_some());
-        assert!(unknown.admit(&bans, &a, "", false).is_err());
-        assert!(unknown.admit(&bans, &a, "", true).is_ok());
+        assert!(unknown.admit(&bans, &a, None, "", false).is_err());
+        assert!(unknown.admit(&bans, &a, None, "", true).is_ok());
         assert!(change(&mut w, "off", &a).contains("Could not save"));
-        assert!(w.admit(&bans, &"d".repeat(64), "", false).is_err());
+        assert!(w.admit(&bans, &"d".repeat(64), None, "", false).is_err());
         fs::write(&switch, b"true").unwrap();
         fs::write(&file, b"broken").unwrap();
         for _ in 0..2 {
             let mut w = Whitelist::open(&base);
             assert!(w.warning().is_some());
-            assert!(w.admit(&bans, &a, "", false).is_err());
-            assert!(w.admit(&bans, &a, "", true).is_ok());
+            assert!(w.admit(&bans, &a, None, "", false).is_err());
+            assert!(w.admit(&bans, &a, None, "", true).is_ok());
             if file.exists() { fs::remove_file(&file).unwrap(); }
         }
         fs::remove_file(dir.join("whitelist-enabled.json")).unwrap();
@@ -259,10 +269,10 @@ mod tests {
         for i in 0..12 {
             let key = format!("{i:064x}");
             w.noted = None;
-            assert!(w.admit(&bans, &key, "", false).is_err());
-            assert!(w.admit(&bans, &"f".repeat(64), "", false).is_err());
+            assert!(w.admit(&bans, &key, None, "", false).is_err());
+            assert!(w.admit(&bans, &"f".repeat(64), None, "", false).is_err());
             w.noted = None;
-            assert!(w.admit(&bans, &key, "", false).is_err());
+            assert!(w.admit(&bans, &key, None, "", false).is_err());
         }
         assert_eq!(w.refused.records.rows.len(), 10);
         assert_eq!(w.refused.records.rows[0].number, 3);

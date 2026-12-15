@@ -893,6 +893,9 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<View>) {
                 && v.history.get(&id).is_some_and(|h| h.iter().any(|(s,_)| anchors.contains(&Some((s.time,s.seq))))) {
                 crate::tp::visit(m,&v,id,String::new(),true,slot).map(|_| "Admin travel starting.".to_string())
             } else { Err("Admin visit unavailable. Try again in Free Roam.".into()) };
+            // Say why to the server too, so the admin who asked is told. A
+            // move that starts says nothing: the server sees us arrive.
+            if let Err(why) = &result { c.emit("moderation:refused", vec![why.as_str().into()]); }
             crate::ui::notify(m,&result.unwrap_or_else(|e| e),4000);
         }
         // Never call a resource VM from the browser callback thread. Keep total

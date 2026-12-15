@@ -284,7 +284,7 @@ pub fn xbox(slot: u32, out: &mut XINPUT_STATE) {
         s.release();
         NONE
     } else {
-        p.wButtons &= !crate::pad_source::xinput_kept(p.wButtons);
+        p.wButtons &= !crate::pad_source::xinput_kept(slot, p.wButtons);
         let pressed = active(p);
         s.keys(Source::Xbox(slot), None, pressed, Instant::now(), front)
     };

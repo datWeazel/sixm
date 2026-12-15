@@ -2,7 +2,7 @@
 
 [Architecture](architecture.md) · [Run with bots](building.md)
 
-At `fd1c37c`, [proto.rs](../../crates/larp-net/src/proto.rs) defines **protocol 11**, ALPN `sixm/9` and default UDP port **30120**. ALPN identifies the transport negotiation, not the application version. [The client](../../mods/sixm/src/update.rs) and [network crate](../../crates/larp-net/src/lib.rs) both declare **BUILD 185**. A build is a release number, not a protocol revision.
+At `bf691ce`, [proto.rs](../../crates/larp-net/src/proto.rs) defines **protocol 11**, ALPN `sixm/9` and default UDP port **30120**. ALPN identifies the transport negotiation, not the application version. [The client](../../mods/sixm/src/update.rs) and [network crate](../../crates/larp-net/src/lib.rs) both declare **BUILD 192**. A build is a release number, not a protocol revision.
 
 ## Admission
 

@@ -130,9 +130,9 @@ the three-second `/weapon` limit.
 | Command | Arguments | Result |
 | --- | --- | --- |
 | `kick` | `#id [reason]` | Disconnect a player, who reads the reason. Admins can only be removed from the server window. |
-| `ban` | `#id [reason]` | Disconnect a player and refuse them from now on. Admins can only be banned from the server window. |
+| `ban` | `#id [reason]` or `fluxer:<id> [reason]` | Disconnect a player and refuse them from now on. Admins can only be banned from the server window. `fluxer:<id>` bans a Fluxer account, online or not, from the server window only. |
 | `whitelist` | `[on/off/add/remove/refused/after number]` | Manage invitations privately. |
-| `bans` | `[after number]` | Five bans at a time: number, name, day, who and why. |
+| `bans` | `[after number]` | Five bans at a time: number, name, Fluxer account if any, day, who and why. |
 | `unban` | `number` | Lift a ban by its number in `bans`, not by player ID. |
 | `announce` | `message` | A public message in everyone's chat, up to 160 characters. |
 
@@ -147,13 +147,20 @@ resource, which new servers have by default. On an older server, copy its folder
 from a fresh `init`. `stop moderation` turns the
 commands off; bans still hold.
 
-A ban is for the player's key. Somebody who makes a new key can join again; SixM
-doesn't use addresses or hardware to recognise people. Bans are kept in
+A ban is for the player's key. On a server that requires Fluxer
+(`fluxer.required`), it is also for the Fluxer account they signed in with, so
+making a new key doesn't get them back in: the same account is refused on any
+key. On a server that doesn't require Fluxer, the account isn't checked, so
+somebody who makes a new key can join again. SixM doesn't use addresses or
+hardware to recognise people. `unban` lifts the key and the account together.
+Bans are kept in
 `bans.json` beside the settings file. Keep it private, don't share it between
 servers, and edit it only while the server is stopped. If the file can't be
 read, the server says so at startup and in `bans`, leaves it as it is, and the
 saved bans **don't** hold until you repair it. If a ban can't be saved, you are
-told, and it holds until the restart.
+told, and it holds until the restart. Don't go back to a server from before
+account bans with a list that has one: it treats the whole file as unreadable,
+so **none** of your bans hold, not only the account ones.
 
 ### Admin tags
 

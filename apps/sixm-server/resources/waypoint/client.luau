@@ -43,6 +43,11 @@ net.on("waypoint:access", function(r)
     if teleport.sky_optional then teleport.sky_optional(rights.admin) end
 end)
 
+-- The server sends these once, when we join, which can be before this script
+-- runs (it may have had to download first): ask for them now. A server that
+-- doesn't know the question says nothing, as it always did.
+net.emit("waypoint:rights")
+
 local function request(action, target)
     if not available() then return ui.notify("This needs free roam and the newest SixM.") end
     if action == "travel" and not rights.travel then return ui.notify("This server has turned off /tp to your waypoint.") end

@@ -144,7 +144,7 @@ runs init on startup, which updates the default resources the same way.
 
 ## Which clients can join?
 
-**Protocol must match.** This source uses protocol 11 and build 191.
+**Protocol must match.** This source uses protocol 11 and build 192.
 If the client's protocol is lower, update the client. If higher, update
 the server. Neither setting below fixes a protocol mismatch.
 

@@ -177,6 +177,15 @@ pub fn dead() -> bool {
     combat().dead.is_some()
 }
 
+/// The player who hit us last, in the last [`KILL_WINDOW`]: their character
+/// is made here before others' ([`crate::killer_cam::first`]).
+pub fn attacker() -> Option<u32> {
+    let c = combat();
+    c.last_hit
+        .filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW)
+        .map(|(k, _, _)| k)
+}
+
 /// A new connection: the world is applied afresh.
 pub fn reset() {
     fall::connected();
@@ -341,8 +350,16 @@ pub fn set_spawn_point(m: &Mod, what: &str) -> Result<String, String> {
 
 /// One of the client's events: hits on us, deaths, the world.
 pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
-    let name = |id: u32| {
-        if view.id == Some(id) { "you".to_owned() } else { view.players.get(&id).map_or(format!("#{id}"), |p| p.name.clone()) }
+    let who = |id: u32| {
+        if view.id == Some(id) {
+            Who::Me
+        } else {
+            Who::Them(
+                view.players
+                    .get(&id)
+                    .map_or(format!("#{id}"), |p| p.name.clone()),
+            )
+        }
     };
     match *e {
         Event::Impact { from, ref impact } => {
@@ -383,16 +400,14 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
         Event::Respawned(id) => puppets::life_changed(id, view.id),
         Event::Died { id, killer, .. } => {
             puppets::life_changed(id, view.id);
-            let line = match killer {
-                Some(k) => {
-                    if Some(k) == view.id {
-                        combat().kills += 1;
-                    }
-                    format!("{} killed {}", name(k), name(id))
-                }
-                None => format!("{} died", name(id)),
-            };
-            crate::ui::notify(&m, &line, 4000);
+            if killer.is_some() && killer == view.id {
+                combat().kills += 1;
+            }
+            // Our own death had its line when we died (see `tick`): never twice.
+            if view.id != Some(id) {
+                let line = feed_line(killer.map(who), who(id));
+                crate::ui::notify(m, &line, 4000);
+            }
         }
         Event::Melee { from, target } => {
             // Aimed at us: our ped; at someone else: their puppet here.
@@ -419,6 +434,37 @@ pub fn event(m: &Mod, client: &Client, view: &View, e: &Event) {
         _ => {}
     }
     let _ = client;
+}
+
+/// Who a kill feed line names: us, or another player.
+#[derive(Clone, Debug, PartialEq)]
+enum Who {
+    Me,
+    Them(String),
+}
+
+/// The kill feed's line for a death: `killer` killed `dead`, or `dead` died.
+fn feed_line(killer: Option<Who>, dead: Who) -> String {
+    match (killer, dead) {
+        (Some(Who::Them(k)), Who::Me) => format!("{k} killed you"),
+        (Some(Who::Me), Who::Them(d)) => format!("You killed {d}"),
+        (Some(Who::Them(k)), Who::Them(d)) => format!("{k} killed {d}"),
+        (_, Who::Me) => "You died".into(),
+        (_, Who::Them(d)) => format!("{d} died"),
+    }
+}
+
+#[test]
+fn the_feed_says_who_killed_you_once_and_plainly() {
+    let ann = || Who::Them("Ann".into());
+    let bo = || Who::Them("Bo".into());
+    assert_eq!(feed_line(Some(ann()), Who::Me), "Ann killed you");
+    assert_eq!(feed_line(None, Who::Me), "You died");
+    assert_eq!(feed_line(Some(Who::Me), ann()), "You killed Ann");
+    assert_eq!(feed_line(Some(ann()), bo()), "Ann killed Bo");
+    assert_eq!(feed_line(None, bo()), "Bo died");
+    // Killing yourself is no kill.
+    assert_eq!(feed_line(Some(Who::Me), Who::Me), "You died");
 }
 
 // A downed NPC-style task is not the player's death. Use the entity death
@@ -559,9 +605,12 @@ pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
     let respawn = c.dead.is_some_and(|since| respawn_due(since.elapsed(), c.holds.any()));
     let dead_now = life.unwrap_or(was_dead);
     let mut notify = false;
+    // We died just now, killed by this player or by nobody.
+    let mut killed = None;
     match (c.dead, dead_now) {
         (None, true) => {
             let killer = c.last_hit.filter(|(_, _, at)| at.elapsed() <= KILL_WINDOW).map(|(k, w, _)| (k, w));
+            killed = Some(killer.map(|(k, _)| k));
             client.died(killer.map(|(k, _)| k), killer.map_or(0, |(_, w)| w));
             c.dead = Some(Instant::now());
             c.deaths += 1;
@@ -599,7 +648,21 @@ pub fn tick(m: &Mod, client: &Client, view: &View) -> Option<Guid> {
     }
     let changed = was_dead != c.dead.is_some();
     if changed { c.swing_edge = SwingEdge::default(); }
+    let back = was_dead && c.dead.is_none();
     drop(c);
+    if let Some(killer) = killed {
+        // Named only when they are still here and not us, as the server does.
+        let killer = killer.filter(|k| Some(*k) != view.id && view.players.contains_key(k));
+        let name = killer
+            .and_then(|k| view.players.get(&k))
+            .map(|p| Who::Them(p.name.clone()));
+        crate::ui::notify(m, &feed_line(name, Who::Me), 4000);
+        crate::killer_cam::died(m, view, killer);
+    }
+    // The killer camera never holds the respawn: it goes as we come back.
+    if back {
+        crate::killer_cam::stop(m);
+    }
     if notify { crate::ui::notify(&m, "sixm: respawned", 2000); }
     if changed { puppets::local_changed(); }
     if let Some((loss, impact_seen)) = health_loss {

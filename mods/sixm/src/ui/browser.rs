@@ -43,6 +43,8 @@ pub struct View<'a> {
     pub confirm: Option<&'a str>,
     /// The name of the server being joined.
     pub joining: Option<&'a str>,
+    /// The server the game is in, or is joining: its button disconnects.
+    pub connected: Option<list::Connected<'a>>,
     pub naming: Option<Naming<'a>>,
     pub name: &'a str,
     /// The protocol this game speaks.
@@ -89,6 +91,8 @@ pub enum Action {
     Refresh,
     /// Join the listed server with this key.
     Join(String),
+    /// Leave the server the game is in.
+    Disconnect,
     /// Change mode for, then join, the listed server with this key.
     Switch(String),
     /// Join an address, with its fingerprint if known, under this name.
@@ -192,6 +196,21 @@ fn ago(seconds: u64) -> String {
         90..=5399 => format!("{} min ago", (seconds + 30) / 60),
         5400..=129_599 => format!("{} h ago", (seconds + 1800) / 3600),
         _ => format!("{} days ago", (seconds + 43_200) / 86_400),
+    }
+}
+
+/// Whether `server` is the one the game is in.
+fn here(view: &View, server: &Listed) -> bool {
+    view.connected
+        .is_some_and(|c| c.is(&server.listing.fingerprint, &server.join))
+}
+
+/// What leaving that server is called: a join still under way is cancelled.
+fn leaving(view: &View) -> &'static str {
+    if view.joining.is_some() {
+        "Cancel join"
+    } else {
+        "Disconnect"
     }
 }
 
@@ -608,6 +627,21 @@ impl State {
             }
         });
         ui.separator();
+        // Enter does what the picked server's button says.
+        let enter = if matches!(self.tab, Tab::Servers | Tab::Favourites)
+            && view
+                .servers
+                .iter()
+                .any(|s| self.picked.as_ref() == Some(&s.key) && here(view, s))
+        {
+            if view.joining.is_some() {
+                "cancel join"
+            } else {
+                "disconnect"
+            }
+        } else {
+            "join"
+        };
         ui.horizontal(|ui| {
             if let Some(joining) = view.joining {
                 ui.spinner();
@@ -621,7 +655,7 @@ impl State {
             } else {
                 ui.label(
                     RichText::new(format!(
-                        "{}: open or close    Enter: join    {}: console{}",
+                        "{}: open or close    Enter: {enter}    {}: console{}",
                         view.menu_key,
                         view.console_key,
                         if view.tab_buttons.is_empty() {
@@ -712,7 +746,11 @@ impl State {
         let held = self.reset_enter_held && super::mouse::down(super::vk::ENTER);
         let enter = self.join_enter(ui.input(|i| i.key_pressed(egui::Key::Enter)), held) && !typing;
         if let Some(server) = picked {
-            if view.pad.switch && view.confirm == Some(server.key.as_str()) {
+            if here(view, server) {
+                if enter || view.pad.accept {
+                    actions.push(Action::Disconnect);
+                }
+            } else if view.pad.switch && view.confirm == Some(server.key.as_str()) {
                 actions.push(Action::Switch(server.key.clone()));
             } else if enter || view.pad.accept {
                 if !needs_fluxer(&server.listing) {
@@ -786,7 +824,11 @@ impl State {
                         }
                         if star {
                             self.star(dir, &server.key);
-                        } else if row.double_clicked() && !self.reset_click && !needs_fluxer(&server.listing) {
+                        } else if row.double_clicked()
+                            && !self.reset_click
+                            && !needs_fluxer(&server.listing)
+                            && !here(view, server)
+                        {
                             actions.push(Action::Join(server.key.clone()));
                         } else if row.clicked() {
                             // The second click on Clear may land on a restored row.
@@ -873,7 +915,10 @@ impl State {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             let switching = view.confirm == Some(server.key.as_str());
-            let text = if switching {
+            let current = here(view, server);
+            let text = if current {
+                leaving(view)
+            } else if switching {
                 "Switch mode and join"
             } else if sign_in_first {
                 "Sign in with Fluxer and join"
@@ -884,15 +929,18 @@ impl State {
             };
             if ui
                 .add_enabled(
-                    view.joining.is_none()
-                        && !view.fluxer.waiting
-                        && !view.fluxer.finishing
-                        && l.version == view.version,
+                    current
+                        || (view.joining.is_none()
+                            && !view.fluxer.waiting
+                            && !view.fluxer.finishing
+                            && l.version == view.version),
                     egui::Button::new(RichText::new(text).strong()),
                 )
                 .clicked()
             {
-                actions.push(if switching {
+                actions.push(if current {
+                    Action::Disconnect
+                } else if switching {
                     Action::Switch(server.key.clone())
                 } else if fluxer_required {
                     Action::FluxerJoin(server.key.clone())
@@ -971,13 +1019,31 @@ impl State {
                         .find(|s| !visit.key.is_empty() && s.key == visit.key);
                     // It may require Fluxer only since the last visit.
                     let fluxer = listed.is_some_and(|s| needs_fluxer(&s.listing));
+                    let current = match listed {
+                        Some(listed) => here(view, listed),
+                        None => view
+                            .connected
+                            .is_some_and(|c| c.is(&visit.fingerprint, &visit.join)),
+                    };
                     ui.horizontal(|ui| {
-                        let text = if fluxer { "Join with Fluxer..." } else { "Join" };
+                        let text = if current {
+                            leaving(view)
+                        } else if fluxer {
+                            "Join with Fluxer..."
+                        } else {
+                            "Join"
+                        };
+                        let free = if fluxer {
+                            !busy
+                        } else {
+                            view.joining.is_none()
+                        };
                         if ui
-                            .add_enabled(if fluxer { !busy } else { view.joining.is_none() }, egui::Button::new(text))
+                            .add_enabled(current || free, egui::Button::new(text))
                             .clicked()
                         {
                             match listed {
+                                _ if current => actions.push(Action::Disconnect),
                                 Some(listed) if fluxer => ask = Some(listed.key.clone()),
                                 Some(listed) => actions.push(Action::Join(listed.key.clone())),
                                 None => actions.push(Action::Direct {
@@ -1155,6 +1221,7 @@ mod tests {
             note: None,
             confirm: None,
             joining: None,
+            connected: None,
             naming: None,
             name: "Ann",
             version: larp_net::proto::VERSION,
@@ -1205,6 +1272,144 @@ mod tests {
         frame(vec![egui::Event::PointerMoved(at)]);
         frame(vec![press(true)]);
         assert_eq!(frame(vec![press(false)]).0, [Action::FluxerCommunity]);
+    }
+
+    #[test]
+    fn the_server_joined_says_disconnect_and_the_others_join() {
+        let print = "ab".repeat(32);
+        let listed = |name: &str, players: usize, fingerprint: &str, join: &str| Listed {
+            listing: larp_net::list::Listing {
+                name: name.into(),
+                fingerprint: fingerprint.into(),
+                players: (0..players).map(|i| format!("p{i}")).collect(),
+                version: larp_net::proto::VERSION,
+                ..Default::default()
+            },
+            key: name.into(),
+            join: join.into(),
+            seen: 0,
+        };
+        // Joined by name; listed by its address, under the same certificate.
+        let servers = [
+            listed("Here", 3, &print, "203.0.113.5:30120"),
+            listed("There", 1, &"cd".repeat(32), "203.0.113.6:30120"),
+        ];
+        let mut view = View {
+            servers: &servers,
+            reading: false,
+            error: None,
+            note: None,
+            confirm: None,
+            joining: None,
+            connected: Some(list::Connected {
+                address: "play.example.org",
+                pin: Some(&print),
+            }),
+            naming: None,
+            name: "Ann",
+            version: larp_net::proto::VERSION,
+            now: 0,
+            menu_key: "F8",
+            console_key: "F9",
+            tab_buttons: "",
+            pad: Pad::default(),
+            fluxer: Fluxer::default(),
+        };
+        let (context, mut state, mut time) = (egui::Context::default(), State::default(), 1.0);
+        let mut frame = |view: &View, events: Vec<egui::Event>| {
+            time += 0.05;
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920.0, 1080.0),
+                )),
+                time: Some(time),
+                events,
+                focused: true,
+                ..Default::default()
+            };
+            let mut actions = Vec::new();
+            let mut output = context
+                .clone()
+                .run_ui(raw, |ui| state.show(ui, view, Path::new("."), &mut actions));
+            output.textures_delta.clear();
+            (actions, output)
+        };
+        let drawn =
+            |out: &egui::FullOutput, text| out.shapes.iter().find_map(|s| text_at(&s.shape, text));
+        let click = |at| {
+            let press = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            [
+                vec![egui::Event::PointerMoved(at)],
+                vec![press(true)],
+                vec![press(false)],
+            ]
+        };
+        frame(&view, vec![]);
+        // The fullest is picked first: the one the game is in.
+        let (_, out) = frame(&view, vec![]);
+        let at = drawn(&out, "Disconnect").expect("its button says Disconnect");
+        assert!(drawn(&out, "Join").is_none());
+        let mut actions = Vec::new();
+        for events in click(at) {
+            actions = frame(&view, events).0;
+        }
+        assert_eq!(actions, [Action::Disconnect]);
+        // Enter does what the button says.
+        let enter = |pressed| egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(&view, vec![egui::Event::PointerMoved(egui::pos2(5.0, 5.0))]);
+        assert_eq!(
+            frame(&view, vec![enter(true), enter(false)]).0,
+            [Action::Disconnect]
+        );
+        // While it is still being joined, the same button cancels the join.
+        view.joining = Some("Here");
+        let (_, out) = frame(&view, vec![]);
+        assert!(drawn(&out, "Disconnect").is_none());
+        let at = drawn(&out, "Cancel join").expect("its button says Cancel join");
+        for events in click(at) {
+            actions = frame(&view, events).0;
+        }
+        assert_eq!(actions, [Action::Disconnect]);
+        view.joining = None;
+        // Out of it, the button joins again, live.
+        view.connected = None;
+        let (_, out) = frame(&view, vec![]);
+        assert!(drawn(&out, "Disconnect").is_none());
+        assert!(drawn(&out, "Join").is_some());
+        // The other server only ever joins.
+        view.connected = Some(list::Connected {
+            address: "203.0.113.5",
+            pin: None,
+        });
+        view.pad.step = 1;
+        frame(&view, vec![]);
+        view.pad.step = 0;
+        let (_, out) = frame(&view, vec![]);
+        assert!(drawn(&out, "Disconnect").is_none());
+        let at = drawn(&out, "Join").expect("There joins");
+        // Not while another join is under way.
+        view.joining = Some("Here");
+        for events in click(at) {
+            actions = frame(&view, events).0;
+        }
+        assert!(actions.is_empty());
+        view.joining = None;
+        for events in click(at) {
+            actions = frame(&view, events).0;
+        }
+        assert_eq!(actions, [Action::Join("There".into())]);
     }
 }
 

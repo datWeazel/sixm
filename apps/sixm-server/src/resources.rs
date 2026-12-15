@@ -815,6 +815,12 @@ impl Host {
             let (h, admins, session) = (self.handle.clone(), self.admins.clone(), self.session.clone());
             let moves = std::rc::Rc::new(std::cell::RefCell::new(larp_net::server::Moves::default()));
             let (step, step_handle, step_admins) = (moves.clone(), h.clone(), admins.clone());
+            let (refuse, refuse_handle) = (moves.clone(), h.clone());
+            // A game's refusal of the move it was asked for (its own words).
+            vm.function("", "move_refused", move |_, (src, reason): (u32, String)| {
+                refuse.borrow_mut().refused(&refuse_handle, src, &reason);
+                Ok(())
+            })?;
             vm.function("", "step_move_group", move |_, enabled: bool| {
                 let roles = step_admins.read().unwrap_or_else(|e| e.into_inner());
                 Ok(step.borrow_mut().step_group(&step_handle, &roles, enabled))

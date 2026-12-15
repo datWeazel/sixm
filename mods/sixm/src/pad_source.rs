@@ -18,8 +18,8 @@ fn xinput_buttons(raw: u16) -> u32 {
 /// The XInput buttons in `raw` that the game is not to see
 /// (`keys::kept_from_game`): a sixm shortcut's button while its modifier is held.
 #[cfg(any(windows, test))]
-pub fn xinput_kept(raw: u16) -> u16 {
-    let kept = crate::keys::kept_from_game(xinput_buttons(raw));
+pub fn xinput_kept(slot: u32, raw: u16) -> u16 {
+    let kept = crate::keys::kept_from_game(crate::keys::PadId::Xinput(slot), xinput_buttons(raw), !0);
     MAP.iter().filter(|&&(_, mapped)| kept & mapped != 0).fold(0, |bits, &(bit, _)| bits | bit) & raw
 }
 

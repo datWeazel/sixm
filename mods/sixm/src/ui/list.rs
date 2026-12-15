@@ -69,6 +69,61 @@ fn matches(server: &Listed, filter: &Filter, version: u32) -> bool {
     })
 }
 
+/// The server the game is in, or is joining or rejoining: the address it
+/// was joined at and, if it was checked, its certificate's fingerprint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Connected<'a> {
+    pub address: &'a str,
+    pub pin: Option<&'a str>,
+}
+
+impl Connected<'_> {
+    /// Whether the server listed (or visited) at `join` with `fingerprint` is
+    /// this one. The fingerprint names a server wherever it is reached, so
+    /// it decides when both are known; otherwise the addresses must agree.
+    pub fn is(&self, fingerprint: &str, join: &str) -> bool {
+        let fingerprint = fingerprint.trim();
+        if let Some(pin) = self.pin.map(str::trim).filter(|p| !p.is_empty())
+            && !fingerprint.is_empty()
+        {
+            return pin.eq_ignore_ascii_case(fingerprint);
+        }
+        // An invite code also names the server by its certificate.
+        if larp_net::meet::read_code(self.address).is_some() {
+            return !fingerprint.is_empty() && larp_net::meet::means(self.address, fingerprint);
+        }
+        address(self.address).is_some_and(|a| address(join) == Some(a))
+    }
+}
+
+/// `host`, `host:port` or `ip:port` as one spelling: the host in lower case
+/// (an IP address written the usual way, `localhost` as 127.0.0.1) and the
+/// port, the default one if none is given. Names are not looked up.
+fn address(text: &str) -> Option<(String, u16)> {
+    let text = text.trim();
+    let (host, port) = match text.parse::<std::net::SocketAddr>() {
+        Ok(at) => (at.ip().to_string(), at.port()),
+        Err(_) => match text.rsplit_once(':') {
+            // As `larp_net::client::resolve` reads it: one colon, then a port.
+            Some((host, port)) if !host.contains(':') => (host.to_owned(), port.parse().ok()?),
+            _ => (text.to_owned(), larp_net::proto::DEFAULT_PORT),
+        },
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.');
+    if host.is_empty() {
+        return None;
+    }
+    let host = match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => ip.to_canonical().to_string(),
+        Err(_) if host.eq_ignore_ascii_case("localhost") => "127.0.0.1".to_owned(),
+        Err(_) => host.to_ascii_lowercase(),
+    };
+    Some((host, port))
+}
+
 /// The places in `servers` of those `filter` shows, in its order. `version`
 /// is the protocol this game speaks.
 pub fn shown(servers: &[Listed], filter: &Filter, version: u32) -> Vec<usize> {
@@ -248,5 +303,37 @@ mod tests {
         // A server with no limit is never full.
         assert!(!full(&servers[3]));
         assert!(full(&servers[1]));
+    }
+
+    #[test]
+    fn the_server_joined_is_known_by_its_fingerprint_or_its_address() {
+        let print = "ab".repeat(32);
+        let other = "cd".repeat(32);
+        // Joined from the list: the fingerprint decides, whatever the address.
+        let listed = Connected {
+            address: "play.example.org:30120",
+            pin: Some(&print),
+        };
+        assert!(listed.is(&print.to_uppercase(), "203.0.113.5:30120"));
+        assert!(!listed.is(&other, "play.example.org:30120"));
+        // A listing without one is matched by address.
+        assert!(listed.is("", "Play.Example.org"));
+        // Joined by address alone: the same place, however it is written.
+        let typed = |address| Connected { address, pin: None };
+        assert!(typed("203.0.113.5").is(&print, "203.0.113.5:30120"));
+        assert!(typed(" 203.0.113.5:30120 ").is("", "203.0.113.5"));
+        assert!(typed("localhost:30121").is("", "127.0.0.1:30121"));
+        assert!(typed("[::ffff:203.0.113.5]:30120").is("", "203.0.113.5:30120"));
+        assert!(typed("[::1]").is("", "[::1]:30120"));
+        assert!(typed("PLAY.example.org.:7777").is("", "play.example.org:7777"));
+        assert!(!typed("203.0.113.5:30121").is("", "203.0.113.5:30120"));
+        assert!(!typed("203.0.113.6").is("", "203.0.113.5"));
+        assert!(!typed("").is("", ""));
+        assert!(!typed("203.0.113.5:port").is("", "203.0.113.5:port"));
+        // Joined by invite code: the code names the certificate.
+        let code = larp_net::meet::code(&print);
+        assert!(typed(&code).is(&print, "203.0.113.5:30120"));
+        assert!(!typed(&code).is(&other, "203.0.113.5:30120"));
+        assert!(!typed(&code).is("", &code));
     }
 }

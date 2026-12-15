@@ -1,6 +1,22 @@
 # Public release checks
 
-This is a review checklist for the artifacts the repository defines, not publication authority. The [build workflows](building.md) do not publish releases.
+This is a review checklist for the artifacts the repository defines. The [build workflows](building.md) do not publish releases; only the release button below does, for maintainers.
+
+## The release button
+
+Maintainers release from GitHub: **Actions → release → Run workflow** on `main`. The [workflow](../../.github/workflows/release.yml) builds the menus, free roam, the mod, the server and the launcher from `main`, signs the update, packs the ZIPs, checks everything ([release_ci.py](../../tools/release_ci.py)) and publishes the next `p<protocol>.<n>` release. The release announcement on Fluxer follows on its own.
+
+Before pressing it:
+
+1. Every change since the last release was tried in the game, and `main`'s `test` check is green.
+2. `BUILD` in [update.rs](../../mods/sixm/src/update.rs) is raised by one, in a pull request. Tick **Only the server changed** instead when nothing but the server changed.
+3. [.github/release-notes.md](../../.github/release-notes.md) holds the new notes, in a pull request: a sentence or two, then one `## Heading` per topic with bullets that start with a bold sentence (each heading becomes a card on Fluxer). Thank contributors in a `## 💜 Thank you` section. Anything below `<!-- github only -->` stays off Fluxer.
+
+Tick **Dry run** to build, sign and check without publishing: the files go to the run's artifacts for three days.
+
+The signing key exists only as the `SIXM_RELEASE_KEY` secret of the `release` environment. That environment gives it to runs from `main` only and asks a maintainer to approve each run. The workflow refuses a secret whose public half isn't the key the mod trusts, so it can never sign with a new key by mistake.
+
+The button reuses the pinned `sixm_host.dll` ([host.sha256](../../apps/sixm-launcher/host.sha256), [host-source.json](../../apps/sixm-launcher/host-source.json)). When the host's own source changed since the release that shipped it, the run stops: that release is made by hand, with a new host and a new pin.
 
 ## Keep the version numbers distinct
 
@@ -22,4 +38,8 @@ This is a review checklist for the artifacts the repository defines, not publica
 
 **Bundled resources.** A newer server updates the default resources it ships, replacing only versions some build shipped ([bundled.rs](../../apps/sixm-server/src/bundled.rs)). Folders written after this feature carry their own record; for older ones it uses [shipped-resources.txt](../../apps/sixm-server/shipped-resources.txt). Run `python tools/shipped_resources.py` after changing a bundled resource: the server's tests fail while the list lacks a bundled file's current version.
 
-Review the three update assets together. The [update reader](../../crates/larp-net/src/update.rs) checks the signature, requires a newer build and verifies the DLL digest. It bounds text reads at 4 KiB and DLL reads at 64 MiB. The ZIP is not the self-update payload. For the standalone server, use the [hosting guide](../../apps/sixm-server/HOSTING.md).
+Review the three update assets together. The [update reader](../../crates/larp-net/src/update.rs) checks the signature, requires a newer build and verifies the DLL digest. It bounds text reads at 4 KiB and DLL reads at 64 MiB. The ZIP is not the self-update payload.
+The release must serve `sixm.dll` with byte ranges (GitHub does): a download that was cut off asks for the rest only.
+A game keeps a finished download in its data folder and checks signature and digest again before each use. When a
+release is withdrawn (an older one is the latest again), a game drops the copy it already fetched at its next start,
+if it can reach the release then. For the standalone server, use the [hosting guide](../../apps/sixm-server/HOSTING.md).

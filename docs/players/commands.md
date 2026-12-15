@@ -33,7 +33,7 @@ scripts; running client scripts get the next chance, then the server.
 | `/time` | `21:30`, `freeze`, `run`, or nothing | **Admin:** set, stop or restart the clock for everyone, or show it. |
 | `/weather` | a name and optionally `now`, `cycle`, `none`, or nothing | **Admin:** change the weather for everyone, or show it. `cycle` lets it change by itself. |
 | `/tag` | optional `#id` first, then `on`, `off`, `text word`, `colour name` or `#rrggbb`, `bold on`/`off`, `reset`, `brackets on`/`off`/`default`, or nothing | **Admin:** your own tag before your name in chat and on your nameplate, as `[Admin] Ann`: show or hide it, change its word, colour or bold, or go back to the server's tag (`[admin_tag]` in server.toml). With `#id` first, another admin's (`/tag #5 colour green`); they are told. `brackets` is for every admin's tag at once; `default` goes back to server.toml's. Kept for next time. |
-| `/ban` | `#id [reason]` | **Admin:** remove a non-admin and refuse their current key. |
+| `/ban` | `#id [reason]` | **Admin:** remove a non-admin and refuse their current key, and their Fluxer account where the server requires Fluxer. |
 | `/whitelist` | `[on/off/add/remove/refused/after number]` | **Admin:** manage invitations privately. |
 | `/bans` | `[after number]` | **Admin:** private list of bans. |
 | `/unban` | `number` | **Admin:** remove a ban by its list number. |
@@ -96,6 +96,7 @@ apply, including permissions on commands sent through `execute`.
 | `ping` | `[id]` or `all` | Request round trips, default all. See `players`. |
 | `tp` | `#id` or `name` | Move near another visible player. |
 | `skycam` | `[on/off/test/sound/clear/stop]` | Show or change the sky camera: a teleport of 150 m or more, or a switch from one server to another, shows the view rising into the sky, crossing over and dropping back onto you, with the game's own switch sounds. A teleport under 1 km only goes partway up, and is quicker. Only a server's admin can turn it off (saved, and only for when they are an admin): their long teleports then hold the view still and cut to them at the other end. `test` shows it where you stand; `sound name` plays one of the switch's sounds (`In`, `Out`, `Hit_1`, `Hit_2`, `Camera_Move`, `close_range`); `clear` turns every screen effect off; `stop` gives the game's camera back at once. |
+| `killcam` | `[on/off/test]` | Show or change the killer camera: when another player kills you, the view turns to them, head and shoulders with their nameplate, for about 4 s and before you respawn. On unless you turn it off (saved). `test` shows the nearest player. |
 | `ride` | none | Ask to enter another player's vehicle as a passenger. |
 | `settings` | none | Open settings. |
 | `rebinds` | none | Open bindings. |
@@ -193,7 +194,8 @@ server, in free roam. The server keeps the time and decides who finished where.
 **Running a race.** Each race's start is on the map ("Race: airport"). Go there and the panel says
 "Press E to start it". Pressing E opens the race and tells everyone in chat; they have 60 seconds to type
 `/race join` (or press E at the start). Then a five-second count begins by itself, once everyone is in
-their car (it waits up to 20 seconds more for anyone still getting there); whoever opened it can
+their car (it waits up to 20 seconds more for anyone still getting there, and no one else can join
+then); whoever opened it can
 `/race start` to skip the wait.
 
 When you join:

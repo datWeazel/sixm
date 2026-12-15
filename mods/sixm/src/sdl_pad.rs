@@ -163,11 +163,14 @@ mod win {
         if crate::game_input::blocked() {
             return false;
         }
+        // SAFETY: as above.
+        let down = unsafe { real(pad, button) };
+        let bit = BUTTONS.iter().find(|&&(b, _)| b == button).map_or(0, |&(_, bit)| bit);
         // A sixm shortcut's button, while its modifier is held, is not the
         // game's: pressing it opens sixm's menu and not the phone as well.
-        if let Some(&(_, bit)) = BUTTONS.iter().find(|&&(b, _)| b == button)
-            && bit & !(pad::LEFT_SHOULDER | pad::RIGHT_SHOULDER) != 0
-        {
+        // One the game had before the modifier stays the game's.
+        let shoulders = pad::LEFT_SHOULDER | pad::RIGHT_SHOULDER;
+        if bit & !shoulders != 0 {
             // SAFETY: as above, for LB and RB.
             let held = unsafe {
                 (if real(pad, 9) { pad::LEFT_SHOULDER } else { 0 })
@@ -177,13 +180,12 @@ mod win {
                         0
                     })
             };
-            if crate::keys::kept_from_game(held) & bit != 0 {
+            let held = held | if down { bit } else { 0 };
+            let id = crate::keys::PadId::Sdl(pad as usize);
+            if crate::keys::kept_from_game(id, held, bit | shoulders) & bit != 0 {
                 return false;
             }
         }
-        // SAFETY: as above.
-        let down = unsafe { real(pad, button) };
-        let bit = BUTTONS.iter().find(|&&(b, _)| b == button).map_or(0, |&(_, bit)| bit);
         crate::pad_keys::button(pad as usize, button, bit, down)
     }
 

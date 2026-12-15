@@ -536,6 +536,17 @@ fn event_plan(
 
 /// Whether an event goes now: the first one at once, then, when it repeats,
 /// once `every` seconds have passed since the last.
+/// Where a group move's code `slot x y z` puts this player: the slot's place
+/// around the centre, laid out as a game lays it out.
+fn group_landing(code: &str) -> Option<(u8, [f32; 3])> {
+    let mut words = code.split(' ');
+    let slot: u8 = words.next()?.parse().ok()?;
+    let n: Vec<f32> = words.map(|w| w.parse().ok()).collect::<Option<_>>()?;
+    let [x, y, z] = n[..] else { return None };
+    let [dx, dy] = larp_net::group_slots::group_offset(slot)?;
+    Some((slot, [x + dx, y + dy, z]))
+}
+
 fn event_due(since_last: Option<Duration>, every: f32) -> bool {
     match since_last {
         None => true,
@@ -1665,6 +1676,17 @@ fn bot(
                         println!("{} moved by an admin to #{}", stamp(), to.unwrap_or(0));
                     }
                 }
+                // An admin's group move: go to the slot's place, as a game does.
+                Event::Script { name, args }
+                    if name == "moderation:move"
+                        && args.first().and_then(|a| a.as_str()) == Some("summon_group") =>
+                {
+                    let code = args.get(1).and_then(|a| a.as_str()).unwrap_or("");
+                    if let Some((slot, at)) = group_landing(code) {
+                        centre = at;
+                        println!("{} moved by an admin's group to slot {slot}", stamp());
+                    }
+                }
                 Event::Script { name, args } if name == "chat:add" && talk.line.is_some() => {
                     // The chat resource's line: {kind, author_id, to, text, ...}.
                     let m = args.first().cloned().unwrap_or_default();
@@ -1987,6 +2009,27 @@ mod event_tests {
         assert!(event_plan(None, None, None).unwrap().is_none());
         assert!(event_plan(None, Some("[]".into()), None).is_err());
         assert!(event_plan(None, None, Some(1.0)).is_err());
+    }
+
+    /// The bot lands where a game would: on the uneven old rings, then 5 m
+    /// rings out to 70 m, never past where the server still counts it arrived.
+    #[test]
+    fn a_group_slot_lands_where_a_game_puts_it() {
+        let far = |slot: u8| {
+            let (s, [x, y, z]) = group_landing(&format!("{slot} 100 -200 3")).unwrap();
+            assert_eq!((s, z), (slot, 3.0));
+            (x - 100.0).hypot(y + 200.0)
+        };
+        for (slot, radius) in [(0, 16.0), (6, 29.0), (30, 42.0), (63, 55.0), (249, 70.0)] {
+            assert!(
+                (far(slot) - radius).abs() < 1e-2,
+                "slot {slot}: {}",
+                far(slot)
+            );
+        }
+        for code in ["250 0 0 0", "1 2 3", "x 0 0 0", "1 0 0 0 0", ""] {
+            assert!(group_landing(code).is_none(), "{code:?}");
+        }
     }
 
     #[test]

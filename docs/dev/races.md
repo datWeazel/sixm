@@ -165,7 +165,8 @@ States: **lobby** (racers joining), **countdown**, **running**, then it closes w
    every racer sits in their car, the server sets the start time. A racer still getting there (their
    car not made, or not in it where the server knows which car a player is in) holds the start up to
    20 s more, which the chat says and the lobby's time shows; the count begins as soon as the last
-   one is in. Then it sets the start time on its clock and sends every racer the delay (`race:countdown`). A client starts
+   one is in. That wait takes no one new: `/race join` and E at the start are refused, and the
+   starts list stops naming the race as open, since a newcomer could not load in by then. Then it sets the start time on its clock and sends every racer the delay (`race:countdown`). A client starts
    its own count from when that arrives, less half its round trip, so everyone sees **GO** at about the
    same moment, give or take how much the round trip varies. The server ignores any claim before its own
    start time, so a client's clock cannot start early.

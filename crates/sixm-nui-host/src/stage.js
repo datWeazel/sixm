@@ -74,8 +74,15 @@ function layout() {
   const f = frames.get(focusName);
   const key = f && keyboard && active && f.visible ? f.name + '#' + f.gen : '';
   if (key && key !== focusedKey) {
-    f.el.focus({preventScroll: true});
-    try { f.el.contentWindow.focus(); } catch { /* cross-origin focus is best effort */ }
+    // A frame that has the focus already (the view gave it back) is left as
+    // it is: focusing it again sends the page's focus to its body.
+    if (document.activeElement !== f.el) {
+      f.el.focus({preventScroll: true});
+      try { f.el.contentWindow.focus(); } catch { /* cross-origin focus is best effort */ }
+    }
+    // The page may have focused its input while it was inert (the bridge
+    // focuses it again now); older bridges ignore this.
+    toPage(f, {t: 'focus'});
   } else if (!key && document.activeElement && document.activeElement !== document.body) {
     document.activeElement.blur();
   }

@@ -85,6 +85,48 @@ fn moderation_checks_source_and_input() {
     assert_eq!(calls.get(),3); // A player's second acceptbring, at once, waits.
 }
 
+#[test]
+fn only_the_server_window_bans_a_fluxer_account() {
+    let vm = Vm::new("moderation", Limits::SERVER, |_| {}).unwrap();
+    vm.function("", "is_admin", |_, id: u32| Ok(id == 0 || id == 7))
+        .unwrap();
+    vm.function("", "notice", |_, _: (u32, String)| Ok(()))
+        .unwrap();
+    vm.function("", "now", |_, ()| Ok(1)).unwrap();
+    let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let seen = calls.clone();
+    vm.function(
+        "",
+        "moderate",
+        move |_, (src, kind, id, text, selected): (u32, String, u32, String, Option<String>)| {
+            seen.borrow_mut().push(format!(
+                "{src} {kind} {id} {text} {}",
+                selected.unwrap_or_default()
+            ));
+            Ok("OK")
+        },
+    )
+    .unwrap();
+    vm.load("server.luau", SCRIPT).unwrap();
+    let ban = |src: u32, line: &str| {
+        let args: Vec<String> = line.split_whitespace().map(str::to_owned).collect();
+        vm.command("ban", src, &args, "ban").unwrap().unwrap();
+    };
+    ban(0, "fluxer:42 spam bots");
+    ban(0, "fluxer:43");
+    ban(0, "fluxer:x1 spam");
+    ban(7, "fluxer:42 spam");
+    ban(7, "#3 spam");
+    assert_eq!(
+        *calls.borrow(),
+        [
+            "0 ban 0 spam bots fluxer:42",
+            "0 ban 0 Removed by an admin fluxer:43",
+            "7 ban 3 spam "
+        ]
+    );
+}
+
 /// The moderation script with `fixture` first: six players (1 and 6 are
 /// admins; 5 is in another zone), what they're told and who is moved.
 fn movers(script: &str) -> Vm {
@@ -107,6 +149,8 @@ fn movers(script: &str) -> Vm {
         function is_admin(id) return id == 0 or id == 1 or id == 6 end
         function notice(_, text) table.insert(said, text) end
         function set_timeout(ms, fn) assert(ms == 500); step = fn end
+        refused = {}
+        function move_refused(src, reason) table.insert(refused, src .. ":" .. reason) end
         function step_move_group(enabled)
             assert(enabled)
             pulses = (pulses or 0) + 1
@@ -115,11 +159,11 @@ fn movers(script: &str) -> Vm {
         function moderate(_, action, id, to)
             if action == "tp_group" then
                 table.insert(moved, "group>" .. id .. to)
-                return "Group move queued; arrival is not confirmed."
+                return "Group move queued."
             end
             assert(action == "tp")
             table.insert(moved, id .. ">" .. to)
-            return if id == 3 then "Request not sent." else "Move request sent. Arrival is not confirmed."
+            return if id == 3 then "Request not sent." else "Move request sent."
         end
     "#,
     )
@@ -153,7 +197,7 @@ fn move_requires_an_explicit_source_and_destination() {
     assert_eq!(m(2, "#2 @s").0, "Only an admin can move other players.");
     assert!(m(1, "Andy @s").1.is_empty());
     assert!(m(1, "#4 Andy").1.is_empty());
-    assert_eq!(m(1, "#2 @s"), ("Move request sent. Arrival is not confirmed.".into(), "2>1".into()));
+    assert_eq!(m(1, "#2 @s"), ("Move request sent.".into(), "2>1".into()));
     assert_eq!(m(1, "#6 @s --force").1, "6>1 force");
     assert_eq!(m(1, "#6 @s --FORCE").1, "6>1 force");
     assert!(m(1, "#6 @s force").1.is_empty());
@@ -174,8 +218,10 @@ fn move_requires_an_explicit_source_and_destination() {
 #[test]
 fn group_command_queues_one_operation_and_advances_on_timer() {
     let vm = movers(SCRIPT);
-    assert_eq!(moving(&vm, 1, "@a @s"),
-        ("Group move queued; arrival is not confirmed.".into(), "group>1".into()));
+    assert_eq!(
+        moving(&vm, 1, "@a @s"),
+        ("Group move queued.".into(), "group>1".into())
+    );
     vm.load("advance", "local first = step; step = nil; first(); assert(step); local last = step; step = nil; last(); assert(step == nil)").unwrap();
     assert_eq!(moving(&vm, 1, "@a @s --force").1, "group>1force");
 }
@@ -200,7 +246,7 @@ fn admins_never_wait_between_commands_but_players_do() {
         vm.eval("return table.concat(moved, ',')").unwrap(),
         json!("2>1,2>1")
     );
-    let sent = "Move request sent. Arrival is not confirmed.";
+    let sent = "Move request sent.";
     assert_eq!(said(), json!(format!("{sent}|{sent}")));
     // Accepting an invitation: an admin twice at once, a player waits.
     vm.load(
@@ -220,4 +266,46 @@ fn admins_never_wait_between_commands_but_players_do() {
     vm.load("later", "clock += 1").unwrap();
     run("acceptbring", 2, "#1 42");
     assert_eq!(said(), json!("accepted 2"));
+}
+
+/// A single move starts the one timer that settles it (an admin is told once
+/// the player arrives); a second move doesn't start a second timer. A game's
+/// refusal reaches the server's call, and nothing but text does.
+#[test]
+fn a_move_starts_the_arrival_timer_and_a_refusal_is_passed_on() {
+    let vm = movers(SCRIPT);
+    assert_eq!(moving(&vm, 1, "#2 @s").1, "2>1");
+    vm.load("timer", "assert(step); tick = step; step = nil")
+        .unwrap();
+    // Already ticking: another move sets no new timer.
+    assert_eq!(moving(&vm, 1, "#4 @s").1, "4>1");
+    vm.load("one timer", "assert(step == nil)").unwrap();
+    // Nothing left to settle: the timer ends, and the next move starts it again.
+    vm.load("done", "pulses = 5; tick(); assert(step == nil)")
+        .unwrap();
+    assert_eq!(moving(&vm, 1, "#2 @s").1, "2>1");
+    vm.load("again", "assert(step)").unwrap();
+    vm.fire_net("moderation:refused", Some(2), &[json!("still teleporting")]);
+    vm.fire_net("moderation:refused", Some(3), &[json!(42)]);
+    vm.fire_net("moderation:refused", Some(4), &[]);
+    assert_eq!(
+        vm.eval("return table.concat(refused, '|')").unwrap(),
+        json!("2:still teleporting")
+    );
+    // Two a second from one game, as many moves as it can wait on; the rest
+    // wait for the next second. Another game has its own two.
+    for _ in 0..5 {
+        vm.fire_net("moderation:refused", Some(2), &[json!("again")]);
+    }
+    vm.fire_net("moderation:refused", Some(5), &[json!("busy")]);
+    assert_eq!(
+        vm.eval("return table.concat(refused, '|')").unwrap(),
+        json!("2:still teleporting|2:again|5:busy")
+    );
+    vm.load("later", "clock += 1").unwrap();
+    vm.fire_net("moderation:refused", Some(2), &[json!("later")]);
+    assert_eq!(
+        vm.eval("return refused[#refused]").unwrap(),
+        json!("2:later")
+    );
 }

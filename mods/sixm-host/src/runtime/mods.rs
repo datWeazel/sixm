@@ -1555,10 +1555,7 @@ impl CurrentThread {
             let owner = creating_thread(base, s, plain);
             let thread = owner.unwrap_or(plain);
             let vtable = own.map_or(0, |c| (c as *const usize).read());
-            let mut program = ((thread + THREAD_PROGRAM_AT) as *const usize).read();
-            if program == 0 {
-                program = ((plain + THREAD_PROGRAM_AT) as *const usize).read();
-            }
+            let program = frame_program(thread, plain);
             let arena = enter_arena(base, block, thread, owner.map(|_| CREATING_ARENA)).map(|g| (base, g));
             (slot as *mut usize).write(our_context(vtable, thread, program));
             Some(CurrentThread { slot, before, put: true, arena })
@@ -1722,6 +1719,215 @@ fn modes() -> Vec<String> {
 /// Where a thread keeps its program (`scr_thread_start`, title+0x1C17F00,
 /// stores its second argument there).
 const THREAD_PROGRAM_AT: usize = 0x380;
+/// Where a thread of the story's class keeps its program: it leaves
+/// [`THREAD_PROGRAM_AT`] null. Read in the running game (build 1.0.2.1,
+/// 2026-12-15): the story's thread held one program at +270h and again at
+/// +278h, the one the frames of its own runs name. It is trusted only while
+/// the two match.
+const STORY_PROGRAM_AT: usize = 0x270;
+/// A program's type ranges: their count, and the table of 24-byte entries
+/// (a module, and at +10h/+14h its first token and the one past its last).
+/// The async create natives take a token into them, so a script hook that
+/// asks the context for "the program running" and looks its task type up
+/// there finds it only in a program that has it. Layout as ViceHook's
+/// docs/SPAWNING.md and Kerosene's spawn.cpp give it (both MIT); read in the
+/// running game: the plain scripts' shared program has one range (1451
+/// types, no task type), the story's eight (with the ped, object and vehicle
+/// task types).
+const PROGRAM_TYPE_RANGES_AT: usize = 0x144;
+const PROGRAM_TYPE_TABLE_AT: usize = 0x148;
+const MOST_TYPE_RANGES: u32 = 64;
+
+/// Whether `at` reads as a script program: 1 to 64 type ranges and a table
+/// of them that can be read.
+fn is_program(at: usize) -> bool {
+    if at == 0 || at % 8 != 0 || !readable(at, PROGRAM_TYPE_TABLE_AT + 8) {
+        return false;
+    }
+    // SAFETY: readable up to the table's pointer, checked above.
+    let (ranges, table) = unsafe {
+        (
+            ((at + PROGRAM_TYPE_RANGES_AT) as *const u32).read(),
+            ((at + PROGRAM_TYPE_TABLE_AT) as *const usize).read(),
+        )
+    };
+    (1..=MOST_TYPE_RANGES).contains(&ranges) && readable(table, ranges as usize * 24)
+}
+
+/// The story's program that last passed [`is_program`]. `frame_program` runs
+/// for every native a mod calls between the title's runs, and the check
+/// costs up to four `ReadProcessMemory` calls, so it is made once for each
+/// value the story's slot holds, not once a call. A value that passed is
+/// trusted for as long as a live story thread still holds it: the title
+/// itself runs that thread by it.
+static STORY_PROGRAM: AtomicUsize = AtomicUsize::new(0);
+
+/// The program our context's frame names for a call answering as `thread`:
+/// the thread's own, for the story's class the one it keeps at
+/// [`STORY_PROGRAM_AT`], and only without either the plain thread's.
+///
+/// A call answering as the story's thread once named the plain scripts'
+/// program (the story's class leaves [`THREAD_PROGRAM_AT`] null). Script
+/// hooks that tick inside a native of ours (ViceHook hooks PLAYER_PED_ID,
+/// and our calls answer with the story's thread id) then found a program
+/// with no task types, and what their plugins spawn was refused ("this
+/// script program has no vehicle task type", Kerosene, 2026-12-15).
+///
+/// # Safety
+/// `thread` and `plain` live script threads of the title.
+unsafe fn frame_program(thread: usize, plain: usize) -> usize {
+    // SAFETY: the caller's.
+    unsafe { frame_program_with(thread, plain, &STORY_PROGRAM) }
+}
+
+/// [`frame_program`], with the story's program that last passed the check
+/// kept in `passed`.
+///
+/// # Safety
+/// As [`frame_program`].
+unsafe fn frame_program_with(thread: usize, plain: usize, passed: &AtomicUsize) -> usize {
+    // SAFETY: threads are at least 390h bytes (the context at +388h is read
+    // of every live one); the story's slot is checked before it is trusted.
+    unsafe {
+        let own = ((thread + THREAD_PROGRAM_AT) as *const usize).read();
+        if own != 0 {
+            return own;
+        }
+        // The story's thread holds its program twice, here and 8 bytes on:
+        // a slot that is something else on another build rarely does.
+        let story = ((thread + STORY_PROGRAM_AT) as *const usize).read();
+        let again = ((thread + STORY_PROGRAM_AT + 8) as *const usize).read();
+        if story != 0 && story == again {
+            if passed.load(Ordering::Relaxed) == story {
+                return story;
+            }
+            if is_program(story) {
+                passed.store(story, Ordering::Relaxed);
+                return story;
+            }
+        }
+        ((plain + THREAD_PROGRAM_AT) as *const usize).read()
+    }
+}
+
+#[cfg(test)]
+mod frame_program_tests {
+    use super::*;
+
+    /// A stand-in script thread: 400h zeroed bytes.
+    fn thread() -> Box<[usize; 0x80]> {
+        Box::new([0; 0x80])
+    }
+
+    /// A stand-in program with `ranges` type ranges, and the table it points to.
+    fn program(ranges: u32) -> (Box<[usize; 0x40]>, Box<[usize; 24]>) {
+        let table = Box::new([0usize; 24]);
+        let mut p = Box::new([0usize; 0x40]);
+        p[PROGRAM_TYPE_RANGES_AT / 8] = (ranges as usize) << 32; // the u32 at +144h
+        p[PROGRAM_TYPE_TABLE_AT / 8] = table.as_ptr() as usize;
+        (p, table)
+    }
+
+    /// Puts `program` in both of a stand-in story thread's slots.
+    fn hold(thread: &mut [usize; 0x80], program: usize) {
+        thread[STORY_PROGRAM_AT / 8] = program;
+        thread[STORY_PROGRAM_AT / 8 + 1] = program;
+    }
+
+    /// `frame_program` with a cache of the test's own.
+    fn named(thread: &[usize; 0x80], plain: &[usize; 0x80], passed: &AtomicUsize) -> usize {
+        // SAFETY: both stand-ins are 400h readable bytes; what the story's
+        // slot holds is checked before it is read.
+        unsafe { frame_program_with(thread.as_ptr() as usize, plain.as_ptr() as usize, passed) }
+    }
+
+    #[test]
+    fn a_call_as_the_storys_thread_names_the_storys_program() {
+        let (story_program, _story_table) = program(8);
+        let (plain_program, _plain_table) = program(1);
+        let (mut story, mut plain) = (thread(), thread());
+        hold(&mut story, story_program.as_ptr() as usize);
+        plain[THREAD_PROGRAM_AT / 8] = plain_program.as_ptr() as usize;
+        let (passed, want) = (AtomicUsize::new(0), story_program.as_ptr() as usize);
+        assert_eq!(named(&story, &plain, &passed), want);
+    }
+
+    #[test]
+    fn a_plain_thread_keeps_its_own_program() {
+        let (own, _table) = program(1);
+        let mut plain = thread();
+        plain[THREAD_PROGRAM_AT / 8] = own.as_ptr() as usize;
+        hold(&mut plain, 0x1234_5678); // whatever a plain thread holds there
+        let passed = AtomicUsize::new(0);
+        assert_eq!(named(&plain, &plain, &passed), own.as_ptr() as usize);
+        assert_eq!(passed.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn what_is_not_a_program_falls_back_to_the_plain_threads() {
+        let (plain_program, _plain_table) = program(1);
+        let (no_ranges, _t) = program(0);
+        let (too_many, _u) = program(65);
+        let (mut story, mut plain) = (thread(), thread());
+        let fallback = plain_program.as_ptr() as usize;
+        plain[THREAD_PROGRAM_AT / 8] = fallback;
+        let passed = AtomicUsize::new(0);
+        for held in [
+            0,
+            0x1001,
+            0x7FFF_FFFF_0000,
+            no_ranges.as_ptr() as usize,
+            too_many.as_ptr() as usize,
+        ] {
+            hold(&mut story, held);
+            assert_eq!(named(&story, &plain, &passed), fallback, "held {held:#x}");
+            assert_eq!(passed.load(Ordering::Relaxed), 0, "held {held:#x}");
+        }
+    }
+
+    #[test]
+    fn a_program_held_once_only_is_not_trusted() {
+        let (story_program, _story_table) = program(8);
+        let (plain_program, _plain_table) = program(1);
+        let (mut story, mut plain) = (thread(), thread());
+        let fallback = plain_program.as_ptr() as usize;
+        plain[THREAD_PROGRAM_AT / 8] = fallback;
+        story[STORY_PROGRAM_AT / 8] = story_program.as_ptr() as usize;
+        let passed = AtomicUsize::new(0);
+        // +278h null, then something else: not the story's two slots.
+        assert_eq!(named(&story, &plain, &passed), fallback);
+        story[STORY_PROGRAM_AT / 8 + 1] = fallback;
+        assert_eq!(named(&story, &plain, &passed), fallback);
+        // Not even when it passed the check before.
+        passed.store(story_program.as_ptr() as usize, Ordering::Relaxed);
+        assert_eq!(named(&story, &plain, &passed), fallback);
+    }
+
+    #[test]
+    fn the_check_is_made_once_for_each_value_the_slot_holds() {
+        let (mut story_program, _story_table) = program(8);
+        let (other_program, _other_table) = program(4);
+        let (plain_program, _plain_table) = program(1);
+        let (mut story, mut plain) = (thread(), thread());
+        let fallback = plain_program.as_ptr() as usize;
+        plain[THREAD_PROGRAM_AT / 8] = fallback;
+        let at = story_program.as_ptr() as usize;
+        hold(&mut story, at);
+        let passed = AtomicUsize::new(0);
+        assert_eq!(named(&story, &plain, &passed), at);
+        assert_eq!(passed.load(Ordering::Relaxed), at);
+        // It would fail the check now. It is not checked again: still named.
+        story_program[PROGRAM_TYPE_RANGES_AT / 8] = 0;
+        assert_eq!(named(&story, &plain, &passed), at);
+        // Without the cache the same bytes are refused.
+        assert_eq!(named(&story, &plain, &AtomicUsize::new(0)), fallback);
+        // Another value in the slot is checked afresh, and kept in its turn.
+        let other = other_program.as_ptr() as usize;
+        hold(&mut story, other);
+        assert_eq!(named(&story, &plain, &passed), other);
+        assert_eq!(passed.load(Ordering::Relaxed), other);
+    }
+}
 
 /// [`readable`], for the script hooks.
 pub fn readable_pub(at: usize, len: usize) -> bool {

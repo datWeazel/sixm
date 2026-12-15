@@ -1,4 +1,4 @@
 description = "Admin notices and moderation"
-version = "1.0"
+version = "1.2"
 server_scripts = ["server.luau"]
 client_scripts = ["client.luau"]

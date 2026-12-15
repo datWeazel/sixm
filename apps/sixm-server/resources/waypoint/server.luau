@@ -5,7 +5,7 @@
 -- Admins moving other players (/tp <who> <to>, @a) is `moves` in the
 -- moderation resource.
 local access = {travel="all", share="all", player="all"}
-local invites, cooldown, shareAfter = {}, {}, {}
+local invites, cooldown, shareAfter, asked = {}, {}, {}, {}
 local serial = 0
 
 local function allowed(id, role)
@@ -37,7 +37,7 @@ end
 local told_admin = {}
 
 on("player_left", function(p)
-    cooldown[p.id], shareAfter[p.id], told_admin[p.id] = nil, nil, nil
+    cooldown[p.id], shareAfter[p.id], told_admin[p.id], asked[p.id] = nil, nil, nil, nil
     clear(p.id)
 end)
 
@@ -50,6 +50,14 @@ local function rights(id)
         player=allowed(id, access.player), admin=is_admin(id)})
 end
 on("player_joined", function(p) rights(p.id) end)
+-- A game whose script wasn't running yet when it joined (it had to download
+-- the resource first) missed the line above: it asks once it runs. Each
+-- player is answered at most once a second, and only about themselves.
+net.on("waypoint:rights", function(src)
+    if not player(src) or now() < (asked[src] or 0) then return end
+    asked[src] = now() + 1
+    rights(src)
+end)
 on("resource_started", function()
     for _, p in players() do rights(p.id) end
 end)

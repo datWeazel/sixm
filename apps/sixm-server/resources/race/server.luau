@@ -230,6 +230,12 @@ local function shown_names()
 end
 
 -- Each saved race's start line, for the map, to one player or everyone.
+-- Racers can join only until the lobby closes: once the start waits for
+-- those still getting into their cars, a newcomer would not load in time.
+local function joinable(r)
+    return r ~= nil and r.state == "lobby" and not r.waitUntil
+end
+
 local function send_starts(to)
     local list = {}
     local all = saved_races()
@@ -242,7 +248,7 @@ local function send_starts(to)
             checkpoints = #def.points - 1, car = car_name(def.car), ghost = def.ghost,
             time = string.format("%02d:%02d", def.hour, def.minute), weather = def.weather})
     end
-    net.emit(to, "race:starts", list, if race and race.state == "lobby" then race.name else false)
+    net.emit(to, "race:starts", list, if joinable(race) then race.name else false)
 end
 
 ---------------------------------------------------------------------------
@@ -462,6 +468,7 @@ local function join(src)
     if not r then return tell(src, "No race is open. Go to a race's start on the map to open one.") end
     if r.racers[src] then return tell(src, "You are already in this race.") end
     if r.state ~= "lobby" then return tell(src, "This race has started. Wait for the next one.") end
+    if not joinable(r) then return tell(src, "This race is no longer taking racers. Wait for the next one.") end
     if not present(player(src)) then return tell(src, "Be in the world to join a race.") end
     if #members() >= MAX_RACERS then return tell(src, string.format("The race is full (%d racers).", MAX_RACERS)) end
     add_racer(src)
@@ -694,6 +701,7 @@ set_interval(250, function()
                 announce(string.format("Waiting up to %d seconds for %s to get into their car%s.", READY_WAIT,
                     if left == 1 then "1 racer" else left .. " racers", if left == 1 then "" else "s"))
                 send_standings()
+                send_starts(-1)
             elseif left == 0 or t >= r.closesAt then
                 begin_count(r)
                 send_starts(-1)

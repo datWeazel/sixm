@@ -5,6 +5,27 @@ newer `sixm.dll` that is signed with the release key. A good one is written over
 mods folder, and the host reloads it as it does any changed mod. An automatic install waits while you
 are connected to a server. It also waits until the screen has faded in and the mod has been loaded for more than a minute.
 
+## Slow connections and closing the game
+
+The new `sixm.dll` is tens of megabytes. Its download has no time limit; it ends only when nothing arrives
+for 30 seconds. A download that was cut off goes on from where it stopped, at the next check or the next
+start of the game.
+
+Downloads are kept in the `update` folder of the mod's data folder. A finished download stays there, with its
+signature, until it is installed. So if you close the game while connected, the build that was ready is
+installed at the next start, before the game joins your last server. The signature and the file are checked
+again before that. It is safe to delete the `update` folder: the next check fetches what it needs.
+
+At the start, the game waits with joining your last server while an update is on its way: for as long as
+the download keeps coming, up to two minutes, and it shows how far it is. After that it joins, and the update
+is installed when you leave the server or start the game again.
+
+If the game keeps running on the old build after an install, the mod says "SixM build … is installed.
+Restart the game to use it." Your runner didn't load the changed file by itself.
+
+If the mod says "your antivirus took the new file away", the old build is still in place and still works.
+Allow the folder that holds `sixm.dll` in your antivirus, then type `update now` in F9.
+
 ## In the game (F9 console)
 
 | Command | What it does |

@@ -144,12 +144,12 @@ pub(crate) enum Phase {
     Land { at: [f32; 3] },
 }
 
-fn smooth(t: f32) -> f32 {
+pub(crate) fn smooth(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
-fn mix(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
@@ -158,7 +158,7 @@ fn above(at: [f32; 3], up: f32) -> [f32; 3] {
 }
 
 /// The shortest turn from heading `a` to `b`, `t` of the way.
-fn turn(a: f32, b: f32, t: f32) -> f32 {
+pub(crate) fn turn(a: f32, b: f32, t: f32) -> f32 {
     use std::f32::consts::{PI, TAU};
     let d = (b - a + PI).rem_euclid(TAU) - PI;
     a + d * t
@@ -358,6 +358,12 @@ pub fn up() -> bool {
     sky().is_some_and(|s| s.ending.is_none())
 }
 
+/// Whether the camera is here at all, handing back too: the killer camera
+/// ([`crate::killer_cam`]) gives way to it.
+pub fn busy() -> bool {
+    sky().is_some()
+}
+
 /// F9's `skycam`.
 pub fn command(m: &Mod, args: &[&str]) -> Result<String, String> {
     match args.first().copied() {
@@ -445,15 +451,15 @@ pub(crate) fn with_ready<T>(f: impl FnOnce() -> T) -> Option<T> {
     Some(out)
 }
 
-fn vector(p: [f32; 3]) -> Vector3 {
+pub(crate) fn vector(p: [f32; 3]) -> Vector3 {
     Vector3::new(p[0], p[1], p[2])
 }
 
-fn xyz(v: Vector3) -> [f32; 3] {
+pub(crate) fn xyz(v: Vector3) -> [f32; 3] {
     [v.x, v.y, v.z]
 }
 
-fn apply(m: &Mod, cam: i32, s: Shot) {
+pub(crate) fn apply(m: &Mod, cam: i32, s: Shot) {
     with_ready(|| {
         let _ = camera::set_cam_coord(m, cam, vector(s.pos), false);
         let _ = camera::set_cam_rot(m, cam, Vector3::new(s.pitch, 0.0, s.heading), 2, false);
@@ -461,7 +467,7 @@ fn apply(m: &Mod, cam: i32, s: Shot) {
 }
 
 /// What the player sees now.
-fn view(m: &Mod) -> Option<Shot> {
+pub(crate) fn view(m: &Mod) -> Option<Shot> {
     let pos = camera::get_final_rendered_cam_coord(m)?;
     let rot = camera::get_final_rendered_cam_rot(m, 2)?;
     [pos.x, pos.y, pos.z, rot.x, rot.z]
@@ -493,8 +499,10 @@ fn rise_anyway(m: &Mod, at: Vector3, hop: Hop) -> bool {
     if up() {
         return true;
     }
-    // One still handing back goes before a new one.
+    // One still handing back goes before a new one, and the sky camera
+    // always wins over the killer camera.
     stop(m);
+    crate::killer_cam::stop(m);
     let Some(start) = view(m) else { return false };
     let cam =
         with_ready(|| camera::create_camera(m, joaat("DEFAULT_SCRIPTED_CAMERA") as i32, true))

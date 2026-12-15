@@ -143,7 +143,7 @@ const MAX_NAME_CHARS: usize = 16;
 /// The game's rectangles a frame, at most: enough for [`MAX_FALLBACK`] plates.
 const MAX_DRAW_RECTS: usize = 160;
 // This is the title-verified tag, not the GTA V/FiveM head tag (31086).
-const HEAD_BONE: i32 = 21030;
+pub(crate) const HEAD_BONE: i32 = 21030;
 
 fn remote(local: Option<u32>, id: u32, loopback: bool) -> bool {
     local.is_some_and(|me| me != id) && id != 0 && !loopback
@@ -318,7 +318,7 @@ fn style(distance: f32, range: f32) -> (f32, f32) {
 
 /// Prefer the title's known head tag, but don't project an unknown bone's
 /// origin, an invalid result, or a coordinate far outside the local ped.
-fn anchor(at: Vector3, head: Option<Vector3>) -> Vector3 {
+pub(crate) fn anchor(at: Vector3, head: Option<Vector3>) -> Vector3 {
     if let Some(h) = head
         && (h.x - at.x).abs() <= 1.25
         && (h.y - at.y).abs() <= 1.25
@@ -611,6 +611,10 @@ pub(crate) fn draw(m: &Mod) {
     let Some(here) = game::coords(m, me) else {
         return;
     };
+    // The plates are projected through the view the game shows; with the
+    // killer camera on, that is far from our ped, so their distance (range,
+    // size and fade) is measured from the camera.
+    let here = crate::killer_cam::eye().unwrap_or(here);
     if !crate::world::screen_faded_in(m) {
         return;
     }

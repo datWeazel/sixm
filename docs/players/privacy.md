@@ -32,7 +32,8 @@ problem happened elsewhere. Turning reports off is not an offline mode.
   changes what **you hear**. Use F9 `voice off` to stop voice, not just
   mute someone. `voice diag` sends diagnostic counts, not recorded audio.
 - The client sends [statistics](../../mods/sixm/src/stats.rs) such as
-  player IDs, movement smoothing and timing, event information and build.
+  player IDs, movement smoothing and timing, event information, build and
+  one word on whether its updater works (such as `ok`, `off` or `blocked`).
   Connection recovery can include seconds away. These are separate from
   crash reports; `reports off` does **not** stop all statistics.
 

@@ -87,6 +87,16 @@ a preference to stop voice altogether; `voice on` restores it.
   focus (L3 and R3), which still works otherwise, and not when you die
   (Wasted). The world, and every other player, keep moving at full speed.
   Offline and in Story Mode time slows as before.
+- When another player kills you, the kill feed says who (`Ann killed you`,
+  or `You died` with no killer), and the one who killed you sees
+  `You killed <name>`. The view then turns to your killer, head and
+  shoulders with their name above, and follows them for about 4 s, back to
+  your own view before you respawn. It doesn't show in Story Mode, during a
+  sky camera move, or when your killer left or is too far away to be here.
+  On a busy server, whoever is shooting at you, and your killer, have their
+  character made before other players near you, so you see them sooner.
+  `killcam off` in F9 turns it off (saved); `killcam test` shows the nearest
+  player.
 - **F3 → Characters** offers character models. Choose **Be yourself again** or
   `/ped reset` to go back. The stock menu changes the model, not individual
   garments. SixM reads the clothing you wear and sends changes to other

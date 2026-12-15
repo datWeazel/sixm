@@ -41,6 +41,7 @@ if the join doesn't get through. If a browser join ends, select Join again
 after checking the cause. If an
 established connection drops, SixM may be trying again already. Check
 `players` in the console before rejoining. Use `disconnect` to stop retries.
+The server you are in shows Disconnect in the browser instead of Join: it does the same.
 
 ### Host access and resources
 
@@ -147,7 +148,13 @@ Enter, then Esc. Check `bind` or [reset controls](playing.md).
 - `no newer build advertised`: compare the running build with the host's
   requirement. For `next manual check in …` or `not checked: …; retry in …`,
   wait for the indicated time. Don't install a download that failed verification.
-- `build … ready`: disconnect or explicitly request `update now`.
+- `sixm.dll: … after … of … bytes; the next try goes on from there`: the
+  download was cut off. Nothing is lost: the next check fetches only the rest.
+- `your antivirus took the new file away`: the old build still works. Allow
+  the folder that holds `sixm.dll` in your antivirus, then `update now`.
+- `build … is installed; restart the game to use it`: restart the game.
+- `build … ready`: disconnect or explicitly request `update now`. If you
+  close the game instead, it is installed at the next start.
   `still staged; could not replace files` or `sixm.dll is not in the mods'
   folder`: check the active mods path and write access. If needed, close
   the game and reinstall the player package. `written to disk` isn't proof

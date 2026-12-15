@@ -1185,6 +1185,11 @@ struct Puppet {
     freed_at: Option<Instant>,
     /// Since when a car copy has been more than [`DESYNC_M`] off its owner's.
     far_since: Option<Instant>,
+    /// A vehicle copy that does not take the velocity written to it, glided
+    /// along its owner's path instead ([`glide_state`]).
+    glide: Glide,
+    /// The rider and vehicle the knock-off guard was last set for ([`hold_on`]).
+    held_on: Option<(Guid, Guid)>,
     ambient_wake_at: Option<Instant>,
     ambient_burst: Option<TrafficBurst>,
     /// Ticks its vehicle stood still for someone in the way, since the last report.
@@ -1276,7 +1281,7 @@ impl Puppet {
     }
 
     fn new() -> Self {
-        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, window: Default::default() }
+        Puppet { bullet_block: None, move_refused_at: None, seat_deferred: false, player_spawn: Default::default(), npc_spawn: Default::default(), model_swap: model_swap::ModelSwapTracker::new(), pending_swap: None, ped: Slot::None, ped_missing_since: None, look: None, look_epoch: Default::default(), look_variants: Vec::new(), look_preset:None, dressed: Default::default(), vehicle: Slot::None, lights: Default::default(), walk: Default::default(), health: 0, weapon: 0, armed_at: None, seated_check: None, copy_renewed: None, held_since: None, boat_freed: None, seat_fails: (None, 0), boat_born: None, road_born: None, road_woken: None, rotor_at: None, doors: 0, engine: None, doing: "new", wanted: None, asked: None, error: 0.0, ticks: 0, error_sum: 0.0, error_max: 0.0, snaps: 0, vehicle_tick: None, cabin_bias: (0.0, 0.0), cabin_track: None, cabin_probe: None, cabin_write_probe: None, cabin_travel: Default::default(), last_at: None, fresh_time: None, seat_miss: None, seat_said: None, prev_target_z: None, sunk_since: None, player_floor_attempt: None, player_hard_floor_since: None, last_rtt_ms: 0.0, still_since: None, freed_at: None, ambient_wake_at: None, ambient_burst: None, yields: 0, air: crate::takeoff::PuppetAirState::new(), jumps: 0, shot_at: None, died_at: None, ducked_at: None, riding: None, last_ride_seat: None, ride_status:"seat unverified", base: None, dead: false, hurt: 0, ped_since: None, held: 0, fights_stopped: 0, swung_at: None, swing_queued: None, local_frame: None, aim: None, fall: Default::default(), distant:true, action: None, firing: None, owner: None, swing_retried: 0, swing_dropped: 0, fight_cleared_at: None, swings: 0, hurt_by_vehicle: false, reaction_level: None, hit_visual: None, struck_at: None, melee_reaction: false, observed: false, eligible_fall: false, stale_knockdown: None, knockdown_repair_at: None, owner_walking_now: false, owner_grounded_now: false, handback: Handback::Idle, impact: None, impacts: 0, events_open: false, aiming: None, boarding: None, liked: false, friend_check: None, shake: (None, 0.0, 0.0, 0), clock: None, motion_lead: None, steering: None, yaw_track: None, far_since: None, glide: Glide::default(), held_on: None, window: Default::default() }
     }
 }
 
@@ -2428,6 +2433,11 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
             .iter()
             .filter_map(|(id, h)| h.back().map(|(s, _)| (*id, v3(s.pos))))
             .collect(),
+    );
+    // But whoever is hitting us, and our killer, first: so we see them.
+    let order = crate::killer_cam::first(
+        order,
+        &[crate::combat::attacker(), crate::killer_cam::wanted()],
     );
     for (id, history) in order.iter().filter_map(|id| view.history.get_key_value(id)) {
         if !view.players.contains_key(id) {
@@ -3949,6 +3959,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             }
             if observed == Some(Some(ped)) {
                 p.seat_fails = (Some(host.vehicle), 0);
+                hold_on(m, p, ped, host.vehicle);
                 p.ride_status="riding (seat verified)";
                 p.boarding = None;
                 p.seat_miss = None;
@@ -3989,7 +4000,7 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
                         p.boarding = Some((host.vehicle, Instant::now()));
                     }
                     _ => {
-                        if seat_or_keep_aboard(m, p, ped, host.vehicle, i32::from(s.seat)) {
+                        if seat_or_keep_aboard(m, p, ped, host.vehicle, i32::from(s.seat), owner_falling(s)) {
                             p.boarding=Some((host.vehicle,Instant::now()));
                         }
                     }
@@ -4059,14 +4070,17 @@ fn step(m: &Mod, p: &mut Puppet, s: &PlayerState, model: u64, hosts: &[Host], pl
             p.doing = "vehicle spawning";
             return;
         };
-        let check_due = p.seated_check.is_none_or(|at| at.elapsed() > Duration::from_secs(1));
+        // Off its seat, it is looked at four times as often: a rider thrown
+        // off here waited a second or more while the bike went on empty.
+        let every = if p.seat_fails.0 == Some(veh) && p.seat_fails.1 > 0 { Duration::from_millis(250) } else { Duration::from_secs(1) };
+        let check_due = p.seated_check.is_none_or(|at| at.elapsed() > every);
         if check_due {
             p.seated_check = Some(Instant::now());
             // A private replica can become locally occupied between snapshots.
             // Do not evict its driver or trust a failed seat lookup.
             match world::seat_occupant(m, veh, -1) {
-                Some(Some(at)) if at == ped => p.seat_fails = (Some(veh), 0),
-                observed if crate::ride::may_board(observed) => { seat_or_keep_aboard(m, p, ped, veh, -1); }
+                Some(Some(at)) if at == ped => { p.seat_fails = (Some(veh), 0); hold_on(m, p, ped, veh); }
+                observed if crate::ride::may_board(observed) => { seat_or_keep_aboard(m, p, ped, veh, -1, owner_falling(s)); }
                 _ => {}
             }
         }
@@ -4847,8 +4861,156 @@ fn watched_drive(local_rider: bool, source: &str, tier: Option<crate::far_cars::
 /// Whether a car copy `far` metres off, for `for_` so far, is put on its
 /// owner's place: only one a player rides in or a player's own car
 /// (`eligible`), after a second, and not again within the cooldown.
-fn desync_due(far: f32, for_: Option<Duration>, eligible: bool, cooldown: bool) -> bool {
-    eligible && cooldown && far > DESYNC_M && for_.is_some_and(|d| d >= Duration::from_secs(1))
+fn desync_due(far: f32, speed: f32, for_: Option<Duration>, eligible: bool, cooldown: bool) -> bool {
+    eligible && cooldown && far > desync_limit(speed) && for_.is_some_and(|d| d >= Duration::from_secs(1))
+}
+
+/// How far (m) a copy may be off before it is put on its owner's place:
+/// more at speed, as [`SNAP_IN_VEHICLE`] grows (a car at 30 m/s with a
+/// third of a second of lag is 10 m off with nothing wrong).
+fn desync_limit(speed: f32) -> f32 {
+    DESYNC_M + SNAP_PER_SPEED * if speed.is_finite() { speed.abs() } else { 0.0 }
+}
+
+/// How long a copy must fail to take its velocity before it glides.
+const GLIDE_AFTER: Duration = Duration::from_millis(250);
+/// Below this owner speed (m/s) a copy is never glided: parking, turning on
+/// the spot and stopping are left to the usual rules.
+const GLIDE_FROM: f32 = 3.0;
+/// ...and once gliding, it stops below this.
+const GLIDE_UNTIL: f32 = 1.5;
+/// A copy taking less than this share of its owner's speed is not moving
+/// with it.
+const GLIDE_TAKEN: f32 = 0.4;
+/// The gap to the owner's place is closed over about this long (s).
+const GLIDE_CLOSE: f32 = 0.3;
+
+/// How often a gliding copy is given one tick of velocity alone, to see
+/// whether the game moves it again (a place written zeroes what is read).
+const GLIDE_ASK: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Default)]
+struct Glide {
+    car: Option<Guid>,
+    slow_since: Option<Instant>,
+    on: bool,
+    /// Set when gliding begins, for one event.
+    started: bool,
+    /// When the game was last asked, and whether that was the last tick.
+    asked: Option<Instant>,
+    asking: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GlideStep {
+    /// Left to the usual rules.
+    Off,
+    /// Moved along its owner's path this tick.
+    Move,
+    /// Given its owner's velocity only, read back next tick.
+    Ask,
+}
+
+/// What the copy `car` gets this tick, given its owner's speed and the
+/// speed it read back (`taken`, none when unreadable). A copy that reads
+/// at least half its owner's speed after an ask is let go.
+fn glide_state(g: &mut Glide, car: Guid, owner: f32, taken: Option<f32>, now: Instant) -> GlideStep {
+    if g.car != Some(car) { *g = Glide { car: Some(car), ..Glide::default() }; }
+    let owner = if owner.is_finite() { owner.abs() } else { 0.0 };
+    if g.on {
+        let answered = std::mem::take(&mut g.asking);
+        if owner < GLIDE_UNTIL || (answered && taken.is_some_and(|t| t >= 0.5 * owner)) {
+            *g = Glide { car: Some(car), ..Glide::default() };
+            return GlideStep::Off;
+        }
+        if g.asked.is_none_or(|at| now.saturating_duration_since(at) >= GLIDE_ASK) {
+            g.asked = Some(now);
+            g.asking = true;
+            return GlideStep::Ask;
+        }
+        return GlideStep::Move;
+    }
+    let moving = taken.is_none_or(|t| t >= GLIDE_TAKEN * owner);
+    if owner < GLIDE_FROM || moving { g.slow_since = None; return GlideStep::Off; }
+    let since = *g.slow_since.get_or_insert(now);
+    if now.saturating_duration_since(since) < GLIDE_AFTER { return GlideStep::Off; }
+    g.on = true;
+    g.started = true;
+    g.asked = Some(now);
+    GlideStep::Move
+}
+
+/// The next place of a gliding copy: on along its owner's velocity, plus a
+/// share of the gap to the owner's place, so it closes in about
+/// [`GLIDE_CLOSE`] without overshooting.
+fn glide_step(at: [f32; 3], target: [f32; 3], velocity: [f32; 3], dt: f32) -> [f32; 3] {
+    let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
+    let k = (dt / GLIDE_CLOSE).min(1.0);
+    std::array::from_fn(|i| {
+        let v = if velocity[i].is_finite() { velocity[i] } else { 0.0 };
+        let ahead = at[i] + v * dt;
+        let goal = target[i] + v * dt;
+        ahead + (goal - ahead) * k
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn a_copy_that_does_not_take_its_velocity_glides() {
+    let car = Guid::default();
+    let t = Instant::now();
+    let mut g = Glide::default();
+    // Moving with its owner: never.
+    use GlideStep::*;
+    let ms = |n| t + Duration::from_millis(n);
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(19.0), t), Off);
+    // Standing while its owner rides on: after a quarter of a second.
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(0.0), t), Off);
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(0.0), ms(100)), Off);
+    assert_eq!(glide_state(&mut g, car, 20.0, Some(0.0), ms(260)), Move);
+    assert!(g.started);
+    // Kept while its owner goes on, even at walking pace; stops when they stop.
+    assert_eq!(glide_state(&mut g, car, 2.0, Some(0.0), ms(300)), Move);
+    assert_eq!(glide_state(&mut g, car, 1.0, Some(0.0), ms(400)), Off);
+    // A slow owner never starts it; a third of their speed does.
+    assert_eq!(glide_state(&mut g, car, 2.0, Some(0.0), t + Duration::from_secs(2)), Off);
+    let mut g = Glide::default();
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(10.0), t), Off);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(10.0), ms(300)), Move);
+    // Every 3 s the game is asked; still standing, the glide goes on.
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(3200)), Move);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(3300)), Ask);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(3333)), Move);
+    // Asked again later, it moves by itself: let go.
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(0.0), ms(6400)), Ask);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(16.0), ms(6433)), Off);
+    assert_eq!(glide_state(&mut g, car, 30.0, Some(29.0), ms(6466)), Off);
+}
+
+#[cfg(test)]
+#[test]
+fn a_glide_goes_on_with_its_owner_and_closes_the_gap() {
+    // On the owner's place, it goes at the owner's velocity.
+    let n = glide_step([0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [20.0, 0.0, 0.0], 0.05);
+    assert!((n[0] - 1.0).abs() < 1e-5 && n[1] == 0.0);
+    // 6 m behind at a standstill: a sixth of the gap per 50 ms tick, never past it.
+    let n = glide_step([0.0, 0.0, 0.0], [6.0, 0.0, 0.0], [0.0; 3], 0.05);
+    assert!((n[0] - 1.0).abs() < 1e-5);
+    let n = glide_step([0.0, 0.0, 0.0], [6.0, 0.0, 0.0], [0.0; 3], 5.0);
+    assert!(n[0] <= 6.0 && n[0] > 1.9);
+    // A bad tick moves nothing.
+    assert_eq!(glide_step([1.0, 2.0, 3.0], [9.0; 3], [f32::NAN; 3], f32::NAN), [1.0, 2.0, 3.0]);
+}
+
+#[cfg(test)]
+#[test]
+fn the_put_back_distance_grows_with_speed() {
+    assert_eq!(desync_limit(0.0), DESYNC_M);
+    assert!((desync_limit(40.0) - (DESYNC_M + 10.0)).abs() < 1e-5);
+    assert!((desync_limit(-40.0) - desync_limit(40.0)).abs() < 1e-5);
+    assert_eq!(desync_limit(f32::NAN), DESYNC_M);
+    assert!(!desync_due(20.0, 40.0, Some(Duration::from_secs(2)), true, true));
+    assert!(desync_due(23.0, 40.0, Some(Duration::from_secs(2)), true, true));
 }
 
 // Time the reports, not frames of prediction. Losing evidence interrupts
@@ -5016,6 +5178,11 @@ enum Carry {
     /// Given its owner's velocity only this tick: the next tick's read of
     /// its velocity says whether the game moves it again.
     Ask,
+}
+
+/// Whether `car` is being carried now (see [`carry_next`]).
+fn carried_now(car: Guid) -> bool {
+    CARRYING.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|c| c.car == car && c.carried.is_some())
 }
 
 /// What is done this tick with a car copy that a player drives and we only
@@ -5674,6 +5841,37 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
         p.doing = "put back on the road";
         return;
     }
+    // A copy that does not move when its velocity is written stood still
+    // and was put in place each time it fell 12 m behind: a motorbike copy
+    // read back 0 m/s the whole time its owner rode at 20-39 m/s and jumped
+    // 2 times every 5 s, and car copies made a third of their owner's speed
+    // (2026-12-15, the same at 1 ms and 600 ms ping, near us and 300 m off,
+    // and in 191). Such a
+    // copy is moved along its owner's path every tick instead: it glides
+    // where it would have jumped, leaning as its owner leans.
+    let watched = watched_drive(local_rider, source, tier.map(|(_, _, tier)| tier), fresh_owner);
+    let taken = measured.map(|r| r.x.hypot(r.y));
+    // Far copies the game has stopped are carried below (`carry_next`);
+    // the glide takes the rest, near ones included.
+    let glide = if !protect && fresh_owner && (source == "player_copy" || watched) && !carried_now(veh) {
+        glide_state(&mut p.glide, veh, s.speed, taken, now)
+    } else {
+        p.glide = Glide::default();
+        GlideStep::Off
+    };
+    if glide != GlideStep::Off {
+        if p.glide.started { crate::stats::event(format!("ev=vehicle_glide src={source} car={car_id} err_m={error:.1} took_mps={:.1} owner_mps={:.1} rtt_ms={:.0}", taken.unwrap_or(-1.0), s.speed, p.last_rtt_ms)); p.glide.started = false; }
+        if glide == GlideStep::Move {
+            let to = glide_step([observed_at.x, observed_at.y, observed_at.z], [target.x, target.y, target.z], s.velocity, dt);
+            world::set_coords_no_offset(m, veh, Vector3::new(to[0], to[1], to[2]));
+            world::set_rotation(m, veh, Vector3::new(s.pitch, s.roll, s.heading));
+        }
+        world::set_velocity(m, veh, Vector3::new(s.velocity[0], s.velocity[1], s.velocity[2]));
+        p.far_since = None;
+        p.ambient_burst = None;
+        p.doing = "gliding with its owner";
+        return;
+    }
     // Desynced: a copy that crashed here (on something the owner never
     // met) chased 30-48 m behind for 15 s and crashed again (2026-12-11).
     // A copy a player rides in, or a player's own car, that stays more than
@@ -5687,9 +5885,8 @@ fn steer_vehicle(m: &Mod, place: Option<&mut bool>, p: &mut Puppet, veh: Guid, s
     // to hit, and nothing put it back. Only to a place with no car, no one
     // and not us in it, and only on fresh word of where its owner is.
     let far = (target.x - at.x).hypot(target.y - at.y);
-    p.far_since = (far > DESYNC_M).then(|| p.far_since.unwrap_or(now));
-    let watched = watched_drive(local_rider, source, tier.map(|(_, _, tier)| tier), fresh_owner);
-    if desync_due(far, p.far_since.map(|t| now.saturating_duration_since(t)), local_rider || source == "player_copy" || watched,
+    p.far_since = (far > desync_limit(s.speed)).then(|| p.far_since.unwrap_or(now));
+    if desync_due(far, s.speed, p.far_since.map(|t| now.saturating_duration_since(t)), local_rider || source == "player_copy" || watched,
         p.freed_at.is_none_or(|t| t.elapsed() >= Duration::from_secs(3)))
         && !someone_at(m, target, 2.5, driver)
         && (!watched || known_clear(crate::far_cars::from_us(target), || world::closest_vehicle_read(m, target, 4.0, 0),
@@ -6507,11 +6704,11 @@ mod tests {
         // 30 m behind after a crash for over a second: put back. Briefly,
         // closer, shared traffic, or straight after the last time: not.
         let s1 = Some(Duration::from_millis(1200));
-        assert!(desync_due(30.0, s1, true, true));
-        assert!(!desync_due(30.0, Some(Duration::from_millis(400)), true, true));
-        assert!(!desync_due(8.0, s1, true, true));
-        assert!(!desync_due(30.0, s1, false, true));
-        assert!(!desync_due(30.0, s1, true, false));
+        assert!(desync_due(30.0, 0.0, s1, true, true));
+        assert!(!desync_due(30.0, 0.0, Some(Duration::from_millis(400)), true, true));
+        assert!(!desync_due(8.0, 0.0, s1, true, true));
+        assert!(!desync_due(30.0, 0.0, s1, false, true));
+        assert!(!desync_due(30.0, 0.0, s1, true, false));
         // A watched car is put back only while its owner drives it and says
         // where: not traffic, a parked car, old word, or one we ride in.
         use crate::far_cars::Tier;
@@ -6863,8 +7060,15 @@ const ABOARD_AFTER: u8 = 4;
 /// time. A rider thrown off a boat was left swimming where it fell while
 /// its player went on (2026-12-11): the seat call alone does nothing for
 /// some peds, and nothing else moved it. True when the seat was tried.
-fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32) -> bool {
+fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32, owner_falls: bool) -> bool {
     use larp_mod_api::{Args, natives as n};
+    // Thrown off here while its player rides on (a bump or a put-in-place
+    // on this screen, not theirs): the fall is ended at once so the seat can
+    // be given back, instead of tumbling while the bike goes on empty.
+    if !owner_falls && world::is_ragdoll(m, ped) {
+        crate::stats::event(format!("ev=rider_lifted seat={seat}"));
+        m.call(n::CLEAR_PED_TASKS_IMMEDIATELY, &Args::new().guid(ped));
+    }
     if p.seat_fails.0 != Some(veh) { p.seat_fails = (Some(veh), 0); }
     let fails = p.seat_fails.1;
     let onto = |m: &Mod| game::coords(m, veh).map(|c| Vector3::new(c.x, c.y, c.z + 1.0));
@@ -6887,6 +7091,7 @@ fn seat_or_keep_aboard(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid, seat: i32)
     if world::seat_occupant(m, veh, seat) == Some(Some(ped)) {
         if fails >= PLACE_AFTER { crate::stats::event(format!("ev=seat_recovered seat={seat} tries={fails}")); }
         p.seat_fails.1 = 0;
+        hold_on(m, p, ped, veh);
         return tried;
     }
     p.seat_fails.1 = fails.saturating_add(1);
@@ -6909,6 +7114,25 @@ fn keep_aboard(m: &Mod, p: &Puppet, ped: Guid, veh: Guid) {
     if at.distance(to) > 1.0 && boarding_move_held(m, ped, to) { return; }
     if let Some(v) = world::velocity_read(m, veh) {
         world::set_velocity(m, ped, v);
+    }
+}
+
+/// Whether a player is falling or thrown, by their own report: only then
+/// may their copy leave its seat by a fall.
+fn owner_falling(s: &PlayerState) -> bool {
+    s.flags & flags::RAGDOLL != 0
+}
+
+/// A rider copy is never knocked off its vehicle by this game's physics
+/// (`SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(ped, 1)`, never): only its player's
+/// own fall, sent with their state, takes it off. Copies thrown off here by
+/// bumps and put-in-places fell 4-7 times in 90 s on a 600 ms bike
+/// (2026-12-15) while their player rode on. Set once per rider and vehicle.
+fn hold_on(m: &Mod, p: &mut Puppet, ped: Guid, veh: Guid) {
+    use larp_mod_api::{Args, natives as n};
+    if p.held_on == Some((ped, veh)) { return; }
+    if m.call(n::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE, &Args::new().guid(ped).int(1)).is_some() {
+        p.held_on = Some((ped, veh));
     }
 }
 

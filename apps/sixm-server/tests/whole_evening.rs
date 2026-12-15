@@ -140,6 +140,8 @@ struct Crowd {
     ids: [u32; N],
     seats: [i8; N],
     away: Option<usize>,
+    /// Standing 500 m off the others.
+    far: Option<usize>,
     car: Option<(u32, usize)>,
     seq: u32,
     deadline: Instant,
@@ -190,6 +192,9 @@ impl Crowd {
             pos: [4. + ((SEED + i as u32 * 7) % 23) as f32, 0., 0.],
             ..Default::default()
         };
+        if self.far == Some(i) {
+            state.pos[0] += 500.;
+        }
         if self.seats[i] != NO_SEAT {
             state.pos = [0.; 3];
             state.seat_parent = self.car.unwrap().0;
@@ -267,6 +272,7 @@ fn whole_evening() {
         ids: [0; N],
         seats: [NO_SEAT; N],
         away: None,
+        far: None,
         car: None,
         seq: 0,
         deadline,
@@ -378,6 +384,9 @@ fn whole_evening() {
             .any(|e| matches!(e, Event::Notice(t) if t.to_lowercase().contains("only an admin")))
     });
     p.check("refused");
+    // Far off when asked, so being seen at the spot later means they came.
+    p.far = Some(1);
+    p.check("far off");
     p.client(0).command(&format!("move #{} @s", p.ids[1]));
     until(deadline, "moved at once", || {
         p.client(1).events().iter().any(|e| {
@@ -386,11 +395,64 @@ fn whole_evening() {
             && args.get(3).and_then(serde_json::Value::as_f64) == Some(f64::from(p.ids[0])))
         })
     });
-    until(deadline, "dispatch is reported without claiming arrival", || {
-        p.client(0).events().iter().any(|e| matches!(e, Event::Notice(text)
-            if text == "Move request sent. Arrival is not confirmed."))
-    });
+    // What the admin is told, kept: reading events takes them.
+    let mut told_admin: Vec<String> = Vec::new();
+    let mut admin_notices = |p: &Crowd| {
+        for e in p.client(0).events() {
+            if let Event::Notice(text) = e {
+                told_admin.push(text);
+            }
+        }
+        told_admin.clone()
+    };
+    until(
+        deadline,
+        "dispatch is reported without claiming arrival",
+        || admin_notices(&p).iter().any(|t| t == "Move request sent."),
+    );
+    // The server sees them at the spot (the states below are near it): told.
+    p.far = None;
     p.check("move requested");
+    let (admin, moved) = (p.ids[0], p.ids[1]);
+    until(
+        deadline,
+        "arrival is confirmed from where the server sees them",
+        || {
+            admin_notices(&p)
+                .iter()
+                .any(|t| *t == format!("Moved #{moved} to #{admin}."))
+        },
+    );
+    // A game that refuses says why, and the admin is told it in its words.
+    p.client(0).command(&format!("move #{moved} @s"));
+    until(deadline, "asked again", || {
+        p.client(1)
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Script { name, .. } if name == "moderation:move"))
+    });
+    p.client(1)
+        .emit("moderation:refused", vec!["still teleporting".into()]);
+    until(deadline, "a refusal reaches the admin", || {
+        admin_notices(&p)
+            .iter()
+            .any(|t| *t == format!("#{moved} couldn't move: still teleporting."))
+    });
+    p.check("move refused");
+    // Already beside the admin when asked: told so, not that they moved.
+    p.client(0).command(&format!("move #{moved} @s"));
+    until(deadline, "asked while there", || {
+        p.client(1)
+            .events()
+            .iter()
+            .any(|e| matches!(e, Event::Script { name, .. } if name == "moderation:move"))
+    });
+    p.check("seen while there");
+    until(deadline, "being there already is not called a move", || {
+        admin_notices(&p)
+            .iter()
+            .any(|t| *t == format!("#{moved} is already at #{admin}."))
+    });
 
     // A fresh server process must preserve policy, not transient cars or seats.
     drop(h);

@@ -95,7 +95,7 @@ fn tp_client(rights: Option<Json>) -> Vm {
     let vm = vm(
         Limits::CLIENT,
         r#"
-        said, ran, went, asked = {}, {}, {}, nil
+        said, ran, went, asked, asked_rights = {}, {}, {}, nil, false
         people = {
             {id=1, name="Me", pos={x=0,y=0,z=0}},
             {id=2, name="Andy", pos={x=10,y=0,z=0}},
@@ -110,7 +110,7 @@ fn tp_client(rights: Option<Json>) -> Vm {
         function execute(line) table.insert(ran, line) end
         ui = {notify=function(text) table.insert(said, text) end, page=function() end}
         teleport = {busy=function() return false end, player=function(who) table.insert(went, who) end, to=function() end}
-        function net.emit(...) asked = {...} end
+        function net.emit(name, ...) if name == "waypoint:rights" then asked_rights = true else asked = {name, ...} end end
     "#,
         CLIENT,
     );
@@ -267,4 +267,46 @@ fn legacy_tpwp_still_requests_travel() {
     vm.load("legacy", "teleport.player = nil; marker = 5").unwrap();
     vm.command("tpwp", 0, &[], "tpwp").unwrap().unwrap();
     assert_eq!(vm.eval("return asked[2]").unwrap(), json!("travel"));
+}
+
+/// The server tells a game its rights once, when it joins. A game whose
+/// waypoint script wasn't running yet (a resource it had to download first)
+/// missed that and stayed "not an admin", so /tp #a #b refused. The script now
+/// asks as soon as it runs, and the server answers each player at most once a
+/// second.
+#[test]
+fn a_game_that_missed_its_rights_can_ask_for_them() {
+    let client = tp_client(None);
+    assert_eq!(client.eval("return asked_rights").unwrap(), json!(true));
+    let server = vm(
+        Limits::SERVER,
+        r#"
+        sent, clock = {}, 0
+        people = {{id=1, name="a", zone=0}, {id=2, name="b", zone=0}}
+        function players() return people end
+        function player(id) return people[id] end
+        function is_admin(id) return id == 1 end
+        function now() return clock end
+        function notice() end
+        function set_interval(_, f) tick = f end
+        function net.emit(id, name, r) if name == "waypoint:access" then sent[id] = (sent[id] or 0) + 1; last = r end end
+    "#,
+        SERVER,
+    );
+    let ask = |from: u32| assert!(server.fire_net("waypoint:rights", Some(from), &[]).is_empty());
+    let told = |id: u32| server.eval(&format!("return sent[{id}] or 0")).unwrap();
+    ask(1);
+    assert_eq!(told(1), json!(1));
+    assert_eq!(server.eval("return last.admin").unwrap(), json!(true));
+    ask(2);
+    assert_eq!(server.eval("return last.admin").unwrap(), json!(false));
+    // Asking again at once is not answered; a second later it is.
+    ask(1);
+    assert_eq!(told(1), json!(1));
+    server.load("later", "clock = 1").unwrap();
+    ask(1);
+    assert_eq!(told(1), json!(2));
+    // Nobody can ask for another's rights, or without being there.
+    ask(9);
+    assert_eq!(told(9), json!(0));
 }

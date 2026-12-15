@@ -1,0 +1,139 @@
+# The release button: Actions → release → Run workflow (on main). Any maintainer can press it.
+# It builds sixm.dll, the server and the launcher from main, signs the update with the release key,
+# packs everything, checks it and publishes the next p<protocol>.<n> release. See CONTRIBUTING.md.
+#
+# Before pressing: the build number is raised and .github/release-notes.md holds the new notes (both by
+# pull request), main's `test` check is green, and the changes were tried in the game.
+#
+# The key only exists as the SIXM_RELEASE_KEY secret of the `release` environment, which takes it from
+# main only and asks a maintainer to approve each run.
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      server_only:
+        description: Only the server changed (keeps the build number)
+        type: boolean
+        default: false
+      dry_run:
+        description: Dry run (build, sign and check, publish nothing; the files go to the run's artifacts)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      GH_TOKEN: ${{ github.token }}
+      # Downloaded crates outside the home folder: C code in them keeps its file paths (__FILE__),
+      # which RUSTFLAGS can't remap, and the server's packer refuses a program naming the builder.
+      CARGO_HOME: D:\cargo-home
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Ready? (tests green, build raised, new notes)
+        id: plan
+        run: |
+          $flags = @()
+          if ('${{ inputs.server_only }}' -eq 'true') { $flags += '--server-only' }
+          if ('${{ inputs.dry_run }}' -eq 'true') { $flags += '--dry-run' }
+          python tools/release_ci.py plan @flags; if ($LASTEXITCODE) { exit 1 }
+
+      - name: Rust toolchain (from rust-toolchain.toml)
+        run: rustup show
+
+      - name: Build the menus, free roam, the mod and the server
+        run: |
+          # No path of the build machine inside the files.
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
+          cargo build --locked --release -p sixm-nui-host; if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release -p larp-freemode; if ($LASTEXITCODE) { exit 1 }
+          $env:SIXM_FREEMODE_DLL = "$PWD\target\release\larp_freemode.dll"
+          $env:SIXM_NUI_HOST_EXE = "$PWD\target\release\sixm-nui-host.exe"
+          cargo build --locked --release -p sixm -p sixm-server --features sixm/nui-release; if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release -p larp-net --example sign-update; if ($LASTEXITCODE) { exit 1 }
+
+      - name: The pinned host
+        run: python tools/release_ci.py host; if ($LASTEXITCODE) { exit 1 }
+
+      - name: Build the launcher with that host inside
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$env:USERPROFILE=~"
+          $env:SIXM_HOST_DLL = "$PWD\release-out\sixm_host.dll"
+          cargo build --locked --release -p sixm-launcher; if ($LASTEXITCODE) { exit 1 }
+          target\release\sixm-launcher.exe --verify-host-package; if ($LASTEXITCODE) { throw 'The launcher refuses this host.' }
+          Copy-Item target\release\sixm.dll, target\release\sixm-server.exe release-out
+
+      - name: Sign the update
+        env:
+          RELEASE_KEY: ${{ secrets.SIXM_RELEASE_KEY }}
+        run: |
+          if (-not $env:RELEASE_KEY) { throw 'The release environment has no SIXM_RELEASE_KEY secret.' }
+          $key = Join-Path $env:RUNNER_TEMP 'release.key'
+          [IO.File]::WriteAllBytes($key, [Convert]::FromBase64String($env:RELEASE_KEY))
+          try {
+            $said = & target\release\examples\sign-update.exe $key '${{ steps.plan.outputs.build }}' release-out\sixm.dll release-out
+            if ($LASTEXITCODE) { throw 'Signing failed.' }
+            $public = ([regex]::Match(($said -join "`n"), 'public key (\w+)')).Groups[1].Value
+            $trusted = ([regex]::Match((Get-Content -Raw crates\larp-net\src\update.rs), 'RELEASE_KEY: &str = "(\w+)"')).Groups[1].Value
+            if (-not $public -or $public -ne $trusted) {
+              Remove-Item -Force release-out\update.json, release-out\update.sig -ErrorAction SilentlyContinue
+              throw 'The secret is not the release key the mod trusts.'
+            }
+          } finally {
+            Remove-Item -Force $key -ErrorAction SilentlyContinue
+          }
+
+      - name: Pack
+        run: |
+          Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+          & tools\package_mod.ps1 -ClientDll release-out\sixm.dll -HostDll release-out\sixm_host.dll
+          & apps\sixm-server\package.ps1 -Exe release-out\sixm-server.exe
+          & apps\sixm-launcher\package.ps1
+          Move-Item dist\sixm-mod-p11.zip, dist\sixm-server-p11.zip, dist\SixM-Windows-Launcher.zip release-out
+          $voice = [IO.Compression.ZipFile]::Open("$PWD\release-out\sixm-voice-resource.zip", 'Create')
+          Get-ChildItem apps\sixm-server\resources\voice -File | Sort-Object Name | ForEach-Object {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($voice, $_.FullName, 'voice/' + $_.Name)
+          }
+          $voice.Dispose()
+          Set-Location release-out
+          Get-FileHash sixm.dll, sixm-server.exe, sixm_host.dll, sixm-voice-resource.zip, sixm-mod-p11.zip, sixm-server-p11.zip, SixM-Windows-Launcher.zip, update.json, update.sig |
+            ForEach-Object { $_.Hash.ToLower() + ' *' + (Split-Path $_.Path -Leaf) } | Set-Content -Encoding ascii SHA256SUMS.txt
+
+      - name: Check before publishing
+        run: python tools/release_ci.py check '${{ steps.plan.outputs.tag }}' '${{ steps.plan.outputs.build }}'; if ($LASTEXITCODE) { exit 1 }
+
+      - name: Keep the files (dry run)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dry-run
+          path: release-out
+          retention-days: 3
+
+      - name: Publish
+        if: ${{ !inputs.dry_run }}
+        run: |
+          Set-Location release-out
+          gh release create '${{ steps.plan.outputs.tag }}' --repo '${{ github.repository }}' `
+            --target '${{ steps.plan.outputs.commit }}' --title '${{ steps.plan.outputs.title }}' `
+            --notes-file ..\.github\release-notes.md `
+            sixm.dll sixm_host.dll sixm-server.exe sixm-mod-p11.zip sixm-server-p11.zip sixm-voice-resource.zip `
+            SixM-Windows-Launcher.zip update.json update.sig SHA256SUMS.txt
+          if ($LASTEXITCODE) { exit 1 }
