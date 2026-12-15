@@ -63,6 +63,7 @@ mod nui;
 #[cfg(windows)]
 mod nui_browser;
 mod nui_frames;
+mod nui_input;
 mod objects;
 mod outfit;
 mod fivem;

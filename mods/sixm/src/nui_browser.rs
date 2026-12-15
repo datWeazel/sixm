@@ -21,6 +21,9 @@ pub enum Event {
     Ready {
         resource: String,
         generation: u64,
+        /// The helper captures the page and hands it input (see `nui_input`);
+        /// `None` where the page is not the helper's.
+        capture: Option<bool>,
     },
     Callback {
         resource: String,
@@ -41,6 +44,7 @@ pub enum Event {
     Stage {
         ok: bool,
         message: String,
+        capture: bool,
     },
 }
 
@@ -110,6 +114,7 @@ impl Browser {
                                 .chars()
                                 .take(200)
                                 .collect(),
+                            capture: v["capture"] == true,
                         }
                     }
                     "frame" => {
@@ -126,6 +131,7 @@ impl Browser {
                     "ready" => Event::Ready {
                         resource,
                         generation,
+                        capture: capture_of(&v),
                     },
                     "call" => {
                         let (Some(id), Some(route)) = (v["id"].as_u64(), v["route"].as_str())
@@ -244,6 +250,16 @@ impl Browser {
         }
         self.send(json!({"op":"msg","name":name,"data":data}))
     }
+    /// Input for a captured view (`name` is a page's or the stage's).
+    pub fn input(
+        &self,
+        name: &str,
+        generation: u64,
+        events: &[crate::nui_input::InputEvent],
+    ) -> Result<(), String> {
+        let events: Vec<Value> = events.iter().map(|e| e.to_value()).collect();
+        self.send(json!({"op":"input","name":name,"gen":generation,"events":events}))
+    }
     pub fn focus(&self, name: &str, keyboard: bool, cursor: bool) -> Result<(), String> {
         self.send(json!({"op":"focus","name":name,"key":keyboard,"cursor":cursor}))
     }
@@ -289,6 +305,7 @@ impl Browser {
                         return Some(Event::Ready {
                             resource,
                             generation,
+                            capture: None,
                         });
                     }
                     Some("call") => {
@@ -339,5 +356,23 @@ impl Drop for Browser {
         for th in self.threads.drain(..) {
             let _ = th.join();
         }
+    }
+}
+
+/// Whether the helper captures, where an event says so: a page in the shared
+/// view says nothing of it, the shared view itself does.
+fn capture_of(v: &Value) -> Option<bool> {
+    v["capture"].as_bool()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ready_page_says_nothing_of_capture_unless_it_does() {
+        assert_eq!(capture_of(&json!({"op":"ready","name":"chat","gen":1})), None);
+        assert_eq!(capture_of(&json!({"op":"ready","capture":true})), Some(true));
+        assert_eq!(capture_of(&json!({"op":"ready","capture":false})), Some(false));
     }
 }

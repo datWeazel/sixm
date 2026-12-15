@@ -316,6 +316,7 @@ const NOTICE: std::time::Duration = std::time::Duration::from_secs(15);
 /// After everything else in the tick: the resources' panels drawn when no
 /// screen was, or nothing drawn when there is nothing to draw.
 pub fn end_tick(m: &Mod) {
+    forward_nui_input();
     // Once egui draws: the note that sixm is loaded, in its look (the
     // host's text one was taken away at load). Where egui failed, the
     // runner's text says it instead.
@@ -892,6 +893,20 @@ fn with_settings<R>(f: impl FnOnce(&mut settings::State) -> R) -> Option<R> {
 /// With `screen` (a menu or the console, which has the keys) the size keys
 /// work and a pointer is drawn where the system shows none; without, only
 /// the panels are.
+/// Captured NUI pages get what was recorded for them since the last tick,
+/// whether anything is drawn or not.
+fn forward_nui_input() {
+    crate::nui_input::flush(|| {
+        let status = sixm_egui::status();
+        let client = mouse::client(status.window);
+        let size = status
+            .size
+            .unwrap_or((client.0.max(0) as u32, client.1.max(0) as u32));
+        let pointer = mouse::position(status.window, size).map(|(x, y)| (x as i32, y as i32));
+        (pointer, client, size)
+    });
+}
+
 fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &std::path::Path)) {
     let mut held = ui();
     let Some(u) = held.as_mut() else { return };
@@ -915,6 +930,7 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
     }
     let points = points_per_pixel(size, u.browser.size());
     mouse::start(status.window);
+    let nui_pointer = crate::nui_input::pointer();
     let (raw, mut clipboard) = input(m, u, size, status.window, points, screen);
     let context = u.context.clone();
     context.set_pixels_per_point(points);
@@ -998,7 +1014,7 @@ fn frame(m: &Mod, screen: bool, mut build: impl FnMut(&mut egui::Ui, &mut Ui, &s
         }
         // Never two: the runner shows the system's own whenever it lets the
         // mouse go, and hides it while it looks around with it.
-        if screen && !mouse::system_pointer_shown() {
+        if (screen || nui_pointer) && !mouse::system_pointer_shown() {
             browser::cursor(ui);
         }
     });
@@ -1171,6 +1187,16 @@ mod mouse {
         }
     }
 
+    /// The size of the window's client area.
+    pub fn client(window: usize) -> (i32, i32) {
+        // SAFETY: a plain query on the game's window.
+        unsafe {
+            let mut client: RECT = std::mem::zeroed();
+            GetClientRect(window as HWND, &mut client);
+            (client.right, client.bottom)
+        }
+    }
+
     /// Where the pointer is in the game's frame of `frame` pixels, while
     /// the game's window is in front.
     pub fn position(window: usize, frame: (u32, u32)) -> Option<(f32, f32)> {
@@ -1297,6 +1323,9 @@ mod mouse {
     }
     pub fn system_pointer_shown() -> bool {
         false
+    }
+    pub fn client(_: usize) -> (i32, i32) {
+        (0, 0)
     }
     pub fn position(_: usize, _: (u32, u32)) -> Option<(f32, f32)> {
         None

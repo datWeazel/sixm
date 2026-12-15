@@ -245,7 +245,11 @@ pub fn set_blocked(on: bool) {
 }
 
 #[cfg(windows)]
-pub use win::{install, uninstall};
+pub use win::{install, uninstall, watch_messages};
+
+/// Has the game window's messages seen (`nui_input`) without holding them.
+#[cfg(not(windows))]
+pub fn watch_messages() {}
 
 #[cfg(not(windows))]
 pub fn install() -> Result<usize, String> {
@@ -297,6 +301,14 @@ mod win {
         let _call = Call::enter();
         // SAFETY: a WH_GETMESSAGE hook: `message` is the MSG read, ours to change.
         unsafe {
+            // A captured NUI page with the focus gets them all (`nui_input`),
+            // also one that lets the game keep them.
+            if code >= 0 && removed == PM_REMOVE && message != 0 && crate::nui_input::armed() {
+                let msg = &*(message as *const MSG);
+                let mut origin = POINT { x: 0, y: 0 };
+                ClientToScreen(msg.hwnd, &mut origin);
+                crate::nui_input::record(msg.message, msg.wParam, msg.lParam, (origin.x, origin.y));
+            }
             if code >= 0 && removed == PM_REMOVE && message != 0 && BLOCKED.load(Ordering::Acquire) {
                 let msg = &mut *(message as *mut MSG);
                 if msg.message == WM_CHAR {
@@ -388,6 +400,15 @@ mod win {
     /// While sixm takes the input: the message hook on the game window's
     /// thread (once), and the key reads of modules loaded since last time.
     pub(super) fn hold_others() {
+        watch_messages();
+        let Some(hooks) = others_hooks() else {
+            return;
+        };
+        hold_reads(hooks);
+    }
+
+    /// The message hook on the game window's thread, set once.
+    pub fn watch_messages() {
         if let Some(window) = our_window() {
             // SAFETY: a hook on a thread of this process, taken off in `uninstall`.
             unsafe {
@@ -412,9 +433,10 @@ mod win {
                 }
             }
         }
-        let Some(hooks) = others_hooks() else {
-            return;
-        };
+    }
+
+    /// The key reads of modules loaded since last time.
+    fn hold_reads(hooks: [Hook; 3]) {
         let mut found = Vec::new();
         // SAFETY: lists this process's modules; the images stay loaded.
         unsafe {
@@ -834,7 +856,7 @@ mod win {
         MESSAGE_THREAD.store(0, Ordering::Release);
         let hook = MESSAGE_HOOK.swap(0, Ordering::AcqRel);
         if hook != 0 {
-            // SAFETY: the hook `hold_others` set.
+            // SAFETY: the hook `watch_messages` set.
             unsafe { UnhookWindowsHookEx(hook as _) };
         }
         let mut kept = false;

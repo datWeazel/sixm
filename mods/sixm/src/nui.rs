@@ -302,6 +302,10 @@ mod platform {
         idle: Option<Duration>,
         /// False with `no-nui-stage.txt`: a view per page, as before.
         shared: bool,
+        /// Whether the helper captures pages and hands them input, once it said.
+        capture: Option<bool>,
+        /// Input could not go into the helper's pipe (said once in the log).
+        input_waits: bool,
         notes: VecDeque<Note>,
     }
 
@@ -326,6 +330,8 @@ mod platform {
                 last_error: None,
                 idle: super::idle_setting(None),
                 shared: true,
+                capture: None,
+                input_waits: false,
                 notes: VecDeque::new(),
             }
         }
@@ -969,6 +975,47 @@ mod platform {
         with_state(|s| s.focus.as_ref().is_some_and(|f| f.0 == resource))
     }
 
+    /// The focused page that takes input while the helper captures it:
+    /// (page, its load, whether it takes keys, and the pointer). The helper
+    /// hands it to the view that holds the page. A page that lets the game
+    /// keep the input takes it too, as its window does on Windows.
+    pub fn input_target() -> Option<(String, u64, bool, bool)> {
+        with_state(|s| {
+            let (resource, keyboard, cursor) = s.focus.as_ref()?;
+            let focus = Some((*keyboard, *cursor));
+            if !crate::nui_input::forwards(s.capture == Some(true), focus, s.suspended) {
+                return None;
+            }
+            let load = s.pages.get(resource)?.load.as_ref().filter(|l| l.ready)?;
+            Some((resource.clone(), load.generation, *keyboard, *cursor))
+        })
+    }
+    /// Whether the input went into the helper's pipe; said once in the log
+    /// while it does not.
+    pub fn send_input(
+        view: &str,
+        generation: u64,
+        events: &[crate::nui_input::InputEvent],
+    ) -> bool {
+        with_state(|s| {
+            let Some(engine) = s.engine.as_ref() else {
+                return false;
+            };
+            match engine.browser.input(view, generation, events) {
+                Ok(()) => {
+                    s.input_waits = false;
+                    true
+                }
+                Err(reason) => {
+                    if !s.input_waits {
+                        s.input_waits = true;
+                        s.note(Note::Log(format!("NUI input waits: {reason}")));
+                    }
+                    false
+                }
+            }
+        })
+    }
     pub fn captures_game_input() -> bool {
         with_state(|s| {
             !s.suspended
@@ -1052,8 +1099,15 @@ mod platform {
                         return None;
                     }
                     Some(Event::ReleaseFocus) => s.force_release_focus(),
-                    Some(Event::Stage { ok, message }) => {
+                    Some(Event::Stage {
+                        ok,
+                        message,
+                        capture,
+                    }) => {
                         s.helper_ready = true;
+                        if ok {
+                            s.capture = Some(capture);
+                        }
                         s.engine_failures = 0;
                         s.engine_retry_at = None;
                         let note = (!ok).then(|| {
@@ -1069,7 +1123,11 @@ mod platform {
                     Some(Event::Ready {
                         resource,
                         generation,
+                        capture,
                     }) if s.live(&resource, generation) => {
+                        if capture.is_some() {
+                            s.capture = capture;
+                        }
                         let page = s.pages.get_mut(&resource).unwrap();
                         let load = page.load.as_mut().unwrap();
                         if load.ready {
@@ -1346,6 +1404,12 @@ mod platform {
         false
     }
     pub fn owns_focus(_: &str) -> bool {
+        false
+    }
+    pub fn input_target() -> Option<(String, u64, bool, bool)> {
+        None
+    }
+    pub fn send_input(_: &str, _: u64, _: &[crate::nui_input::InputEvent]) -> bool {
         false
     }
     pub fn captures_game_input() -> bool {

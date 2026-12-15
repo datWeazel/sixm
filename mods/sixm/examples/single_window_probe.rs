@@ -13,6 +13,14 @@ mod nui_browser;
 #[path = "../src/nui_frames.rs"]
 #[allow(dead_code)]
 mod nui_frames;
+#[cfg(windows)]
+#[path = "../../../crates/sixm-nui-host/src/input.rs"]
+#[allow(dead_code)]
+mod input_model;
+#[cfg(windows)]
+mod nui_input {
+    pub(crate) use crate::input_model::InputEvent;
+}
 
 #[cfg(windows)]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -83,6 +91,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Some(Event::Ready {
                 resource,
                 generation: got,
+                ..
             }) => {
                 assert_eq!(resource, directory::OWNER);
                 assert_eq!(got, generation);

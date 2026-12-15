@@ -191,9 +191,37 @@ through the DevTools protocol (`Page.captureScreenshot`, with a transparent
 background) and sends them to the mod as PNG, with where the view lies in the
 game's window; the mod draws them with egui under its own interface, the
 stage below the others. A view is captured up to 30 times a second while it
-changes, and less often, down to twice a second, while it stays the same.
+changes or the player works it, and less often, down to twice a second, while
+it stays the same. What a page draws in answer to input therefore shows a
+little later than on Windows (about 50 to 90 ms at 2560x1440); SixM's own
+pointer is drawn at once.
 
-Captured pages take no input yet: the game keeps mouse and keyboard.
+Input reaches a captured page the same way. While a page has the focus
+(`SetNuiFocus`), the mod records the game window's messages as they leave its
+queue (key presses and releases, typed characters, mouse buttons, the wheel)
+and the pointer's position once a frame, and sends them to the helper (the
+keys if the page took the keyboard, the mouse if it took the cursor), which
+hands them to the focused view in order with `Input.dispatchMouseEvent` and
+`Input.dispatchKeyEvent`: a key press comes with its key code, its `code`
+from the scan code and its `key` from the character it types (with Alt held
+it types nothing, as on Windows), Ctrl+A, C, V,
+X, Z and Y run the editing commands, and a second click soon and near is a
+double click. The page acts focused (`Emulation.setFocusEmulationEnabled`)
+though its window never is. Each view has one sequence for its input and
+for the scripts that change which page gets it (the shared view's focus, and
+pages mounted, removed or shown), so a press and its release reach the page
+they were meant for. The helper keeps what each page was handed down, and
+lets go of it before anything else reaches the page: when the focus moves to
+another page or load, when the page gives up the keyboard or the cursor, is
+hidden or removed, when the game's window goes behind another or is
+minimized, and when input could not keep up (the mod's queue or the page's
+backlog overflowed). Input that arrives meanwhile is dropped. A release that
+fails is tried again; a page that turns its releases down five times in a
+row is unloaded, as is a page whose renderer fails. A call that has not come
+back after two seconds counts as failed. SixM draws the
+pointer when the page asked for one. A page that lets the game keep the input
+(`SetNuiFocusKeepInput`) gets it as well, as on Windows. Not handed on: input
+method editors and the page's pointer shapes.
 
 The helper finds Wine itself. `SIXM_NUI_CAPTURE=1` turns capturing on
 elsewhere (to try it on Windows), `SIXM_NUI_CAPTURE=0` turns it off.
