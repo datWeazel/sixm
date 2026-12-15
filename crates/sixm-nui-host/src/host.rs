@@ -451,9 +451,12 @@ fn make_page(
     let readyurl = url.clone();
     let container = window(parent, class)?;
     let mut context = context()?;
+    // The bridge goes in before the page's own scripts, in every frame (it
+    // leaves all but the page's top frame alone): wry runs a main-frame-only
+    // script only once the page has begun, after them where loading is slow.
     let view=builder(&mut context)
  .with_navigation_handler(move|u|u==nav).with_custom_protocol("sixmnui".into(),move|_,req|asset(req,&sites))
- .with_initialization_script_for_main_only(&bootstrap,true).with_ipc_handler(move|req|{
+ .with_initialization_script_for_main_only(&bootstrap,false).with_ipc_handler(move|req|{
  if req.uri().scheme_str()!=Some("https")||req.uri().authority().map(|a|a.as_str())!=Some(&ipchost)||req.body().len()>36*1024{return}
  let Ok(v)=serde_json::from_str::<Value>(req.body())else{return};let (Some(id),Some(route))=(v["id"].as_u64(),v["route"].as_str())else{return};
  if id==0||id>9_007_199_254_740_991||!wire::route_ok(route)||v["data"].to_string().len()>32768{return}
