@@ -1087,7 +1087,9 @@ impl Host {
                 self.say(said);
             }
         }
-        let mut next_database = 0usize;
+        // The resource served last by each pump: a busy one can't keep the
+        // later ones' callbacks waiting forever.
+        let (mut last_database, mut last_network) = (None::<String>, None::<String>);
         loop {
             for id in warnings.try_iter().take(8) {
                 (self.log)(format!("#{id} exceeded a resource queue budget: dropping work"));
@@ -1102,11 +1104,8 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
             let until = Instant::now() + Duration::from_millis(2);
-            // A busy first resource must not keep later callbacks waiting forever.
-            let count = self.running.len();
-            let first = next_database % count.max(1);
-            for (name, resource) in self.running.iter().cycle().skip(first).take(count) {
-                next_database = (next_database % count) + 1;
+            for (name, resource) in round(&self.running, last_database.as_deref()) {
+                last_database = Some(name.clone());
                 if let Err(error) = resource.db.pump_until(&resource.vm, until) {
                     (self.log)(format!("[{name}] database callback: {error}"));
                 }
@@ -1115,9 +1114,13 @@ impl Host {
                 }
             }
             let until = Instant::now() + Duration::from_millis(2);
-            for (name, resource) in &self.running {
+            for (name, resource) in round(&self.running, last_network.as_deref()) {
+                last_network = Some(name.clone());
                 for line in resource.net.pump_until(&resource.vm, until) {
                     (self.log)(format!("[{name}] {line}"));
+                }
+                if Instant::now() >= until {
+                    break;
                 }
             }
             for (name, r) in &self.running {
@@ -2268,6 +2271,26 @@ fn with_weapon(player: &mut Json, weapon: Option<u64>) {
     if let Some(w) = weapon {
         player["weapon"] = Json::String(format!("{w:08x}"));
     }
+}
+
+/// Every entry once, from the one after `after` (which need not be there
+/// any more) round to it.
+fn round<'a, V>(
+    running: &'a BTreeMap<String, V>,
+    after: Option<&str>,
+) -> impl Iterator<Item = (&'a String, &'a V)> + use<'a, V> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    let (later, earlier) = match after {
+        Some(a) => (
+            running.range::<str, _>((Excluded(a), Unbounded)),
+            running.range::<str, _>((Unbounded, Included(a))),
+        ),
+        None => (
+            running.range::<str, _>((Unbounded, Unbounded)),
+            running.range::<str, _>((Unbounded, Excluded(""))),
+        ),
+    };
+    later.chain(earlier)
 }
 
 #[cfg(test)]

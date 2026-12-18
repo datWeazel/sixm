@@ -71,6 +71,9 @@ pub struct Session {
     socks: Socks,
     /// The socket asked first next time, so a busy one doesn't hold the rest.
     turn: Cell<usize>,
+    /// Whether a socket's event goes before a request's callback next, so
+    /// neither kind holds the other up.
+    sockets_next: Cell<bool>,
 }
 
 impl Session {
@@ -97,30 +100,38 @@ impl Session {
 
     /// Runs the callbacks of answers and messages that came, until `until`.
     /// Returns the lines for the owner's log.
+    /// Requests and sockets take turns.
     pub fn pump_until(&self, vm: &Vm, until: Instant) -> Vec<String> {
         let mut lines = Vec::new();
         let mut done = 0;
-        while done < PER_PUMP && Instant::now() < until {
-            let Some((cb, (result, notes))) = self.next() else {
-                break;
-            };
-            done += 1;
-            lines.extend(notes);
-            if let Err(e) = deliver(vm, cb, result) {
-                lines.push(format!("http callback: {e}"));
-            }
-        }
-        while done < PER_PUMP && Instant::now() < until {
-            let Some((sock, event)) = self.next_event() else {
-                break;
-            };
-            if let Event::Log(line) = event {
-                lines.push(line);
-                continue;
-            }
-            done += 1;
-            if let Err(e) = dispatch(vm, &sock, event) {
-                lines.push(format!("ws callback: {e}"));
+        // Whether each kind may still have something.
+        let (mut requests, mut sockets) = (true, true);
+        while done < PER_PUMP && Instant::now() < until && (requests || sockets) {
+            if sockets && (self.sockets_next.get() || !requests) {
+                let Some((sock, event)) = self.next_event() else {
+                    sockets = false;
+                    continue;
+                };
+                if let Event::Log(line) = event {
+                    lines.push(line);
+                    continue;
+                }
+                done += 1;
+                self.sockets_next.set(false);
+                if let Err(e) = dispatch(vm, &sock, event) {
+                    lines.push(format!("ws callback: {e}"));
+                }
+            } else {
+                let Some((cb, (result, notes))) = self.next() else {
+                    requests = false;
+                    continue;
+                };
+                done += 1;
+                self.sockets_next.set(true);
+                lines.extend(notes);
+                if let Err(e) = deliver(vm, cb, result) {
+                    lines.push(format!("http callback: {e}"));
+                }
             }
         }
         lines
@@ -473,6 +484,7 @@ impl Engine {
             queue,
             socks,
             turn: Cell::new(0),
+            sockets_next: Cell::new(false),
         })
     }
 }

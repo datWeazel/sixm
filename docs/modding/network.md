@@ -209,6 +209,10 @@ The whole server has at most 64 requests and 64 WebSockets open at once. A
 script that reads slowly doesn't lose messages: the server stops reading from
 that socket until the script catches up.
 
+Callbacks run in small batches each tick. Requests and sockets take turns, and
+so do resources: a resource that always has callbacks waiting can't hold up the
+others, but it does get slower when they're busy too.
+
 ## What is refused, and why
 
 - **Unencrypted traffic to the internet.** `http://` and `ws://` work only to

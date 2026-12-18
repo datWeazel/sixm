@@ -3599,3 +3599,20 @@ fn a_private_player_data_key_reaches_only_its_owner() {
     drop(r);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn a_round_starts_after_the_resource_served_last() {
+    let running: BTreeMap<String, ()> = ["a", "b", "c"].map(|n| (n.to_owned(), ())).into();
+    let names = |after: Option<&str>| {
+        round(&running, after)
+            .map(|(n, _)| n.as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(None), ["a", "b", "c"]);
+    // `a` used up the time: `b` and `c` go first next tick.
+    assert_eq!(names(Some("a")), ["b", "c", "a"]);
+    assert_eq!(names(Some("c")), ["a", "b", "c"]);
+    // The last one served has stopped since: the round goes on after its name.
+    assert_eq!(names(Some("bb")), ["c", "a", "b"]);
+    assert_eq!(round(&BTreeMap::<String, ()>::new(), Some("a")).count(), 0);
+}

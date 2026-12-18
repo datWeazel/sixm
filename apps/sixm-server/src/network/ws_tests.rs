@@ -579,6 +579,30 @@ fn messages_wait_for_the_script_and_none_are_lost() {
 }
 
 #[test]
+fn requests_and_sockets_take_turns_in_a_busy_resource() {
+    let p = peer(None);
+    let vm = vm("r");
+    let session = engine(allow(p.port)).bind(&vm).unwrap();
+    // Eight refusals that ask again from their callback: there is always a
+    // request's callback ready.
+    vm.load(
+        "s",
+        &format!(
+            "{H} ws.connect('ws://127.0.0.1:{}/many', H())
+            local function again() http.request({{ url = 'http://127.0.0.1:1/', method = 'CONNECT' }}, again) end
+            for i = 1, 8 do again() end",
+            p.port
+        ),
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..10 {
+        session.pump_until(&vm, Instant::now() + Duration::from_secs(1));
+    }
+    assert!(log(&vm).len() >= 20, "the socket was heard: {:?}", log(&vm));
+}
+
+#[test]
 fn stopping_the_resource_closes_its_sockets_with_1001_and_no_callbacks() {
     let p = peer(None);
     let vm = vm("r");
