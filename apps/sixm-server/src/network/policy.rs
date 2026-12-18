@@ -120,6 +120,11 @@ impl Url {
             format!("{host}:{}", self.target.port)
         }
     }
+
+    /// Whether `other` has the same scheme, host and port.
+    pub fn same_origin(&self, other: &Url) -> bool {
+        self.scheme == other.scheme && self.target == other.target
+    }
 }
 
 impl std::fmt::Display for Url {

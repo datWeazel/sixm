@@ -39,6 +39,52 @@ pub struct Request {
     /// `Transfer-Encoding` or `Connection`.
     pub headers: Vec<(HeaderName, HeaderValue)>,
     pub body: Bytes,
+    pub redirect: Redirect,
+}
+
+/// Which redirects a request follows. The other side picks where a redirect
+/// goes, so by default the script's data only goes on to where it was sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Redirect {
+    /// Only to the same scheme, host and port.
+    #[default]
+    SameOrigin,
+    /// Also to another origin the resource may reach. What proves who we are
+    /// stays with the first one; the other headers and the body go on.
+    Follow,
+    /// None: the redirect is the reply.
+    Manual,
+}
+
+impl Redirect {
+    pub fn read(text: &str) -> Option<Redirect> {
+        Some(match text {
+            "same-origin" => Redirect::SameOrigin,
+            "follow" => Redirect::Follow,
+            "manual" => Redirect::Manual,
+            _ => return None,
+        })
+    }
+
+    /// Whether a redirect from `from` to `to` is followed. An error when it
+    /// never may be: a public host sending the request into the server's own
+    /// network.
+    pub fn takes(self, from: &Url, to: &Url) -> Result<bool, String> {
+        if self == Redirect::Manual {
+            return Ok(false);
+        }
+        if from.same_origin(to) {
+            return Ok(true);
+        }
+        // The owner's entries for local hosts are for asking them directly.
+        if !from.target.host.local() && to.target.host.local() {
+            return Err(format!(
+                "a redirect from {} to {} is refused: a public host never sends a request into the server's own network",
+                from.target, to.target
+            ));
+        }
+        Ok(self == Redirect::Follow)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -58,11 +104,20 @@ pub fn tls_roots() -> rustls::RootCertStore {
 }
 
 /// What every request shares: the entries, TLS, and who has connected where.
+/// What the log said about a resource and a target.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Mark {
+    Allowed,
+    Refused,
+    /// A redirect from it to this target was not followed.
+    Stayed(Target),
+}
+
 pub struct Net {
     policy: Policy,
     tls: Arc<rustls::ClientConfig>,
-    /// (resource, target, allowed) already in the log.
-    seen: Mutex<HashSet<(String, Target, bool)>>,
+    /// (resource, target, what) already in the log.
+    seen: Mutex<HashSet<(String, Target, Mark)>>,
 }
 
 impl Net {
@@ -118,16 +173,27 @@ impl Net {
                         .map(str::to_owned)
                 })
                 .flatten();
-            let Some(location) = location else {
+            let Some(location) = location.filter(|_| req.redirect != Redirect::Manual) else {
                 return read(reply, limits.response_bytes).await;
             };
-            drop(reply);
             if hops == MAX_REDIRECTS {
                 return Err(format!("more than {MAX_REDIRECTS} redirects"));
             }
-            hops += 1;
             let next = policy::redirect(&req.url, &location)?;
-            if next.target != req.url.target {
+            if !req.redirect.takes(&req.url, &next)? {
+                let (from, to) = (origin(&req.url), origin(&next));
+                self.note(
+                    resource,
+                    &req.url.target,
+                    Mark::Stayed(next.target.clone()),
+                    notes,
+                    || format!("network: a redirect from {from} to {to} was not followed: another origin needs redirect = \"follow\""),
+                );
+                return read(reply, limits.response_bytes).await;
+            }
+            drop(reply);
+            hops += 1;
+            if !req.url.same_origin(&next) {
                 // Another host: what proves who we are stays with the first one.
                 req.headers.retain(|(n, _)| {
                     !matches!(
@@ -186,13 +252,13 @@ impl Net {
         let at = match self.reach(resource, url).await {
             Ok(at) => at,
             Err(e) => {
-                self.note(resource, target, false, notes, || {
+                self.note(resource, target, Mark::Refused, notes, || {
                     format!("network: refused: {e}")
                 });
                 return Err(e);
             }
         };
-        self.note(resource, target, true, notes, || {
+        self.note(resource, target, Mark::Allowed, notes, || {
             format!("network: first connection to {target}")
         });
         connect(&at)
@@ -224,15 +290,20 @@ impl Net {
         &self,
         resource: &str,
         target: &Target,
-        allowed: bool,
+        mark: Mark,
         notes: &mut Vec<String>,
         line: impl FnOnce() -> String,
     ) {
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
-        if seen.len() < MOST_SEEN && seen.insert((resource.to_owned(), target.clone(), allowed)) {
+        if seen.len() < MOST_SEEN && seen.insert((resource.to_owned(), target.clone(), mark)) {
             notes.push(line());
         }
     }
+}
+
+/// `url` without its path: what the log may show of it.
+fn origin(url: &Url) -> String {
+    format!("{}://{}", url.scheme.as_str(), url.host_header())
 }
 
 async fn connect(at: &[SocketAddr]) -> std::io::Result<tokio::net::TcpStream> {

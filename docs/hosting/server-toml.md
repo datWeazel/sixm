@@ -388,9 +388,12 @@ panel = ["127.0.0.1:3001"]          # only panel
 bridge = ["127.0.0.1:3002"]         # only bridge
 ```
 
-Redirects are followed (at most 5), and each one is checked like the first
-request. A redirect to another host drops the `Authorization` and `Cookie`
-headers. A WebSocket never follows a redirect: it fails instead.
+Redirects to the same origin (scheme, host and port) are followed, at most 5,
+and each one is checked like the first request. A script only follows a
+redirect to another origin when it asks for that (`redirect = "follow"`), and
+then the `Authorization` and `Cookie` headers stay behind. A redirect from a
+public host to a local or private address is always refused, so a host you
+allow can't steer a request to the services you listed for direct use. A WebSocket never follows a redirect: it fails instead.
 
 **WebSockets** (`ws.connect`) take only text messages. A binary message
 closes the socket (code 1003), and so does one larger than `message_bytes`

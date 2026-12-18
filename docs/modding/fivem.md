@@ -28,7 +28,7 @@ Before you start, some scripts won't work whatever you do:
 |---|---|
 | ESX, QBCore, ox_lib | not possible |
 | A database (oxmysql, mysql-async) | not possible; small data can go in `SetResourceKvp` |
-| `PerformHttpRequest`, so Discord webhooks | only to the hosts the server's owner allows in [`[network]`](../hosting/server-toml.md#web-requests-from-scripts-network); otherwise it fails with status 0 |
+| `PerformHttpRequest`, so Discord webhooks | only to the hosts the server's owner allows in [`[network]`](../hosting/server-toml.md#web-requests-from-scripts-network); otherwise it fails with status 0. A redirect to another host is not followed unless the script asks ([Redirects](network.md#redirects)) |
 | JavaScript or C# scripts | not run, only Lua |
 | `stream/` (its own cars, clothes, maps) | only texture files (`.ztd`) are sent, and replace the game's own of the same name; the rest are not loaded |
 | `@other/file.lua` in the manifest | not loaded; copy the file in |

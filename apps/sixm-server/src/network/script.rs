@@ -1,10 +1,10 @@
 //! `http.request` for a resource's scripts, and the answers back in its tick.
 //!
 //! `http.request(options, callback)`: `options` is an address (a GET) or a
-//! table with `url`, and `method`, `headers` and `body` if needed. The
-//! callback gets `(status, body, headers, error)`; a request that was refused
-//! or failed before a reply gets status 0, no body and the reason, as FiveM
-//! scripts expect. Every callback comes in a later tick, never during the call.
+//! table with `url`, and `method`, `headers`, `body` and `redirect` if
+//! needed. The callback gets `(status, body, headers, error)`; a request that
+//! was refused or failed before a reply gets status 0, no body and the reason,
+//! as FiveM scripts expect. Every callback comes in a later tick, never during the call.
 //!
 //! `ws.connect(url, options?, handlers)`: a WebSocket, returned at once as
 //! `{send, close}`. `options` may have `headers`; `handlers` may have `open`,
@@ -25,7 +25,7 @@ use mlua::{Function, Table, Value};
 use sixm_script::Vm;
 use tokio::sync::{mpsc, oneshot};
 
-use super::http::{Request, Response};
+use super::http::{Redirect, Request, Response};
 use super::policy::{self, Scheme};
 use super::ws::{self, Event};
 use super::{Engine, MOST_OPEN, MOST_SOCKETS, On};
@@ -256,10 +256,11 @@ impl Bucket {
 /// Reads `http.request`'s options into a request of at most `most` bytes.
 fn request(options: Value, most: usize) -> Result<Request, String> {
     let bad = |_: mlua::Error| {
-        "http.request: give a url, or a table with url, method, headers and body".to_owned()
+        "http.request: give a url, or a table with url, method, headers, body and redirect"
+            .to_owned()
     };
-    let (url, method, headers, body) = match options {
-        Value::String(s) => (s.to_str().map_err(bad)?.to_owned(), None, None, None),
+    let (url, method, headers, body, redirect) = match options {
+        Value::String(s) => (s.to_str().map_err(bad)?.to_owned(), None, None, None, None),
         Value::Table(t) => (
             t.raw_get::<Option<String>>("url")
                 .map_err(bad)?
@@ -268,6 +269,7 @@ fn request(options: Value, most: usize) -> Result<Request, String> {
             t.raw_get::<Option<Table>>("headers").map_err(bad)?,
             t.raw_get::<Option<mlua::LuaString>>("body")
                 .map_err(|_| "http.request: the body must be a string")?,
+            t.raw_get::<Option<String>>("redirect").map_err(bad)?,
         ),
         _ => return Err(bad(mlua::Error::runtime(""))),
     };
@@ -278,6 +280,12 @@ fn request(options: Value, most: usize) -> Result<Request, String> {
             .ok()
             .filter(|m| *m != Method::CONNECT && *m != Method::TRACE)
             .ok_or_else(|| format!("http.request: {m} is not a method"))?,
+    };
+    let redirect = match redirect.as_deref() {
+        None => Redirect::default(),
+        Some(r) => Redirect::read(r).ok_or_else(|| {
+            format!("http.request: redirect is same-origin, follow or manual, not {r}")
+        })?,
     };
     let (headers, mut size) = read_headers(headers, "http.request", HTTP_OURS)?;
     size += url.path.len() + url.host_header().len();
@@ -295,6 +303,7 @@ fn request(options: Value, most: usize) -> Result<Request, String> {
         url,
         headers,
         body,
+        redirect,
     })
 }
 

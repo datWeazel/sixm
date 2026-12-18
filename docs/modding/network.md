@@ -73,9 +73,30 @@ end)
 
 A plain address is a GET: `http.request("https://discord.com/api/v10/gateway", cb)`.
 
-Redirects are followed, at most 5, and each one is checked like the first
-request. A redirect to another host drops `Authorization`, `Proxy-Authorization`
-and `Cookie`.
+### Redirects
+
+The other side chooses where a redirect goes, so by default your data only
+goes on to the place you sent it:
+
+- `redirect = "same-origin"` (the default): a redirect to the same scheme,
+  host and port is followed, with the method, body and headers. One to another
+  origin is not: your callback gets the redirect itself as the reply, its
+  status (such as 302) and its `location` header, and the server log says so
+  once. Ask the new address yourself if you trust it.
+- `redirect = "follow"`: a redirect to another origin is followed too, if the
+  resource may reach it. `Authorization`, `Proxy-Authorization` and `Cookie`
+  stay behind. Your other headers go on, and so does the body after a 307 or
+  308. Only use it when you're happy for both to reach the new host.
+- `redirect = "manual"`: no redirect is followed.
+
+A redirect from a public host to a local or private address is always refused,
+whatever you choose: your entries for local services are for asking them
+directly. At most 5 redirects are followed, and each one is checked like the
+first request.
+
+```lua
+http.request({ url = "https://example.com/download", redirect = "follow" }, cb)
+```
 
 ## WebSockets
 
@@ -207,8 +228,14 @@ that socket until the script catches up.
 
 `PerformHttpRequest(url, cb, method, data, headers)` works on the server, with
 the same rules and limits as `http.request`. On a network or policy failure
-`cb` gets status 0, as FiveM scripts expect. A sixth `options` argument is
-ignored. In a player's game it always answers status 0.
+`cb` gets status 0, as FiveM scripts expect. In a player's game it always
+answers status 0.
+
+Redirects differ from FiveM. FiveM follows them anywhere. Here only redirects
+to the same origin are followed (see [Redirects](#redirects)), and the script
+gets one to another origin as its reply. `options.followLocation = false`
+follows none, as in FiveM. To follow one to another origin, pass
+`{ redirect = "follow" }` as the sixth argument.
 
 ```lua
 PerformHttpRequest(GetConvar("webhook", ""), function(status, body, headers)

@@ -11,7 +11,7 @@ use hyper::header::{HeaderName, HeaderValue};
 use serde_json::{Value as Json, json};
 use sixm_script::{Limits as VmLimits, Vm};
 
-use super::http::{self, Limits, Net, Request, Response};
+use super::http::{self, Limits, Net, Redirect, Request, Response};
 use super::policy::{self, Policy, Scheme};
 use super::{Engine, Settings};
 
@@ -116,7 +116,12 @@ fn ask(
     body: &str,
     limits: &Limits,
 ) -> (Result<Response, String>, Vec<String>) {
-    let req = Request {
+    let req = request(method, address, headers, body);
+    perform(net, resource, req, limits)
+}
+
+fn request(method: Method, address: &str, headers: &[(&str, &str)], body: &str) -> Request {
+    Request {
         method,
         url: policy::url(address, &[Scheme::Http, Scheme::Https]).unwrap(),
         headers: headers
@@ -129,7 +134,16 @@ fn ask(
             })
             .collect(),
         body: body.to_owned().into(),
-    };
+        redirect: Redirect::default(),
+    }
+}
+
+fn perform(
+    net: &Net,
+    resource: &str,
+    req: Request,
+    limits: &Limits,
+) -> (Result<Response, String>, Vec<String>) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -298,25 +312,35 @@ fn hosts_not_allowed_for_the_resource_are_refused_before_connecting_and_logged_o
     );
 }
 
-#[test]
-fn redirects_are_checked_and_what_proves_who_we_are_stays_with_the_first_host() {
+/// Two sites on this machine, both allowed. `first` sends `/same` on to
+/// itself, `/cross` (307) and `/post` (303) to `other`, `/scheme` to itself
+/// over https, `/away` to a port not allowed, and `/loop` to itself forever.
+fn two_sites() -> (Site, Site, Net) {
     let other = site(|_| reply("200 OK", &[], "there"));
     let to = other.port;
     let first = site(move |req| {
-        if req.starts_with("POST /same") {
-            reply("307 Temporary Redirect", &["Location: /kept"], "")
-        } else if req.starts_with("POST /kept") {
-            reply("200 OK", &[], "kept")
-        } else if req.starts_with("GET /loop") {
-            reply("302 Found", &["Location: /loop"], "")
-        } else if req.starts_with("GET /away") {
-            reply("302 Found", &["Location: http://127.0.0.1:1/"], "")
-        } else {
-            reply(
+        let path = req.split(' ').nth(1).unwrap_or("");
+        let me = req
+            .lines()
+            .find_map(|l| l.strip_prefix("host: "))
+            .unwrap_or("")
+            .to_owned();
+        match path {
+            "/same" => reply("307 Temporary Redirect", &["Location: /kept"], ""),
+            "/kept" => reply("200 OK", &[], "kept"),
+            "/loop" => reply("302 Found", &["Location: /loop"], ""),
+            "/away" => reply("302 Found", &["Location: http://127.0.0.1:1/"], ""),
+            "/scheme" => reply("302 Found", &[&format!("Location: https://{me}/")], ""),
+            "/cross" => reply(
+                "307 Temporary Redirect",
+                &[&format!("Location: http://127.0.0.1:{to}/there")],
+                "",
+            ),
+            _ => reply(
                 "303 See Other",
                 &[&format!("Location: http://127.0.0.1:{to}/there")],
                 "",
-            )
+            ),
         }
     });
     let n = net(
@@ -326,41 +350,28 @@ fn redirects_are_checked_and_what_proves_who_we_are_stays_with_the_first_host() 
         ],
         &[],
     );
+    (first, other, n)
+}
+
+const SECRET: [(&str, &str); 3] = [
+    ("authorization", "Bot secret"),
+    ("cookie", "a=b"),
+    ("x-other", "stays"),
+];
+
+#[test]
+fn redirects_stay_on_the_same_origin_unless_the_script_says_follow() {
+    let (first, other, n) = two_sites();
     let base = format!("http://127.0.0.1:{}", first.port);
-    let secret = [
-        ("authorization", "Bot secret"),
-        ("cookie", "a=b"),
-        ("x-other", "stays"),
-    ];
+    let to = other.port;
 
-    // 303 to another host: a GET without the body, without the secrets.
-    let r = ask(
-        &n,
-        "r",
-        Method::POST,
-        &format!("{base}/post"),
-        &secret,
-        "data",
-        &limits(),
-    )
-    .0
-    .unwrap();
-    assert_eq!(&r.body[..], b"there");
-    let there = other.asked.lock().unwrap()[0].clone();
-    assert!(there.starts_with("GET /there "), "{there}");
-    assert!(
-        !there.contains("authorization") && !there.contains("cookie") && !there.contains("data"),
-        "{there}"
-    );
-    assert!(there.contains("x-other: stays"), "{there}");
-
-    // 307 on the same host: the method, the body and the secrets stay.
+    // 307 on the same origin: the method, the body and the secrets stay.
     let r = ask(
         &n,
         "r",
         Method::POST,
         &format!("{base}/same"),
-        &secret,
+        &SECRET,
         "data",
         &limits(),
     )
@@ -375,18 +386,60 @@ fn redirects_are_checked_and_what_proves_who_we_are_stays_with_the_first_host() 
         "{kept}"
     );
 
-    let e = ask(
+    // To another origin: not followed, the redirect is the reply, said once.
+    for (path, status) in [("/cross", 307), ("/post", 303)] {
+        let (r, notes) = ask(
+            &n,
+            "r",
+            Method::POST,
+            &format!("{base}{path}"),
+            &SECRET,
+            "data",
+            &limits(),
+        );
+        let r = r.unwrap();
+        assert_eq!(r.status, status);
+        assert_eq!(
+            header(&r, "location"),
+            Some(format!("http://127.0.0.1:{to}/there").as_str())
+        );
+        if path == "/cross" {
+            assert_eq!(
+                notes,
+                [format!(
+                    "network: a redirect from http://127.0.0.1:{} to http://127.0.0.1:{to} was not followed: another origin needs redirect = \"follow\"",
+                    first.port
+                ),]
+            );
+        } else {
+            assert!(notes.is_empty(), "{notes:?}");
+        }
+    }
+    assert!(
+        other.asked.lock().unwrap().is_empty(),
+        "the other site is never asked"
+    );
+
+    // The same host and port over https is another origin too.
+    let r = ask(
         &n,
         "r",
         Method::GET,
-        &format!("{base}/away"),
+        &format!("{base}/scheme"),
         &[],
         "",
         &limits(),
     )
     .0
-    .unwrap_err();
-    assert!(e.contains("127.0.0.1:1 is not allowed"), "{e}");
+    .unwrap();
+    assert_eq!(r.status, 302);
+
+    // `manual`: not even the same origin.
+    let mut req = request(Method::POST, &format!("{base}/same"), &[], "data");
+    req.redirect = Redirect::Manual;
+    let r = perform(&n, "r", req, &limits()).0.unwrap();
+    assert_eq!((r.status, header(&r, "location")), (307, Some("/kept")));
+
     let e = ask(
         &n,
         "r",
@@ -399,6 +452,71 @@ fn redirects_are_checked_and_what_proves_who_we_are_stays_with_the_first_host() 
     .0
     .unwrap_err();
     assert!(e.contains("more than 5 redirects"), "{e}");
+}
+
+#[test]
+fn with_follow_a_redirect_goes_to_another_allowed_origin_without_what_proves_who_we_are() {
+    let (first, other, n) = two_sites();
+    let base = format!("http://127.0.0.1:{}", first.port);
+    let follow = |path: &str| {
+        let mut req = request(Method::POST, &format!("{base}{path}"), &SECRET, "data");
+        req.redirect = Redirect::Follow;
+        perform(&n, "r", req, &limits()).0
+    };
+
+    // 303: a GET without the body.
+    assert_eq!(&follow("/post").unwrap().body[..], b"there");
+    let there = other.asked.lock().unwrap()[0].clone();
+    assert!(there.starts_with("GET /there "), "{there}");
+    assert!(
+        !there.contains("authorization") && !there.contains("cookie") && !there.contains("data"),
+        "{there}"
+    );
+    assert!(there.contains("x-other: stays"), "{there}");
+
+    // 307: the method and the body go on, the secrets don't.
+    assert_eq!(&follow("/cross").unwrap().body[..], b"there");
+    let there = other.asked.lock().unwrap()[1].clone();
+    assert!(
+        there.starts_with("POST /there ") && there.ends_with("data"),
+        "{there}"
+    );
+    assert!(
+        !there.contains("authorization") && !there.contains("cookie"),
+        "{there}"
+    );
+
+    // Each hop is checked.
+    let e = follow("/away").unwrap_err();
+    assert!(e.contains("127.0.0.1:1 is not allowed"), "{e}");
+}
+
+#[test]
+fn a_public_host_never_redirects_into_the_servers_own_network() {
+    let url = |u: &str| policy::url(u, &[Scheme::Http, Scheme::Https]).unwrap();
+    let public = url("https://api.example.com/a");
+    let local = url("http://127.0.0.1:3001/admin");
+    for mode in [Redirect::SameOrigin, Redirect::Follow] {
+        let e = mode.takes(&public, &local).unwrap_err();
+        assert!(
+            e.contains("api.example.com:443") && e.contains("127.0.0.1:3001"),
+            "{e}"
+        );
+    }
+    assert_eq!(Redirect::Manual.takes(&public, &local), Ok(false));
+    // Local to local, and public to public, are the script's choice.
+    let other_local = url("http://127.0.0.1:3002/");
+    let other_public = url("https://cdn.example.com/");
+    assert_eq!(Redirect::Follow.takes(&local, &other_local), Ok(true));
+    assert_eq!(Redirect::Follow.takes(&public, &other_public), Ok(true));
+    assert_eq!(
+        Redirect::SameOrigin.takes(&public, &other_public),
+        Ok(false)
+    );
+    assert_eq!(
+        Redirect::SameOrigin.takes(&public, &url("https://api.example.com/b")),
+        Ok(true)
+    );
 }
 
 /// A TLS server's setup for `localhost`, and the authority its certificate
@@ -533,6 +651,40 @@ fn without_network_a_request_gets_status_0_in_a_later_tick() {
 }
 
 #[test]
+fn a_script_gets_a_redirect_to_another_origin_as_its_reply_unless_it_says_follow() {
+    let (first, other, _) = two_sites();
+    let vm = vm("panel");
+    let settings = Settings {
+        allow: vec![
+            format!("127.0.0.1:{}", first.port),
+            format!("127.0.0.1:{}", other.port),
+        ],
+        ..Settings::default()
+    };
+    let session = engine(settings).bind(&vm).unwrap();
+    let at = format!("http://127.0.0.1:{}/cross", first.port);
+    vm.load(
+        "s",
+        &format!("http.request({{ url = '{at}', method = 'POST', body = 'x' }}, {KEEP})"),
+    )
+    .unwrap();
+    let (got, _) = wait(&vm, &session);
+    assert_eq!(got["s"], json!(307), "{got}");
+    assert!(other.asked.lock().unwrap().is_empty());
+    vm.load(
+        "s",
+        &format!("got = nil; http.request({{ url = '{at}', method = 'POST', body = 'x', redirect = 'follow' }}, {KEEP})"),
+    )
+    .unwrap();
+    let (got, _) = wait(&vm, &session);
+    assert_eq!(
+        (&got["s"], &got["b"]),
+        (&json!(200), &json!("there")),
+        "{got}"
+    );
+}
+
+#[test]
 fn a_script_posts_and_its_callback_gets_status_body_and_headers() {
     let s = site(|_| reply("200 OK", &["Content-Type: text/plain"], "fine"));
     let vm = vm("bridge");
@@ -604,6 +756,10 @@ fn refusals_bad_options_and_limits_come_back_as_status_0() {
         (
             "http.request({ url = 'http://127.0.0.1:1/', body = {} }, cb)",
             "must be a string",
+        ),
+        (
+            "http.request({ url = 'http://127.0.0.1:1/', redirect = 'always' }, cb)",
+            "redirect is same-origin, follow or manual",
         ),
         ("http.request(5, cb)", "give a url"),
     ] {

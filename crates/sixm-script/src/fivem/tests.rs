@@ -1348,6 +1348,8 @@ fn perform_http_request_goes_through_the_hosts_http_request_on_the_server_only()
                 posted = { s = s, b = b, t = h["content-type"], e = e }
             end, "POST", '{"a":1}', { ["Content-Type"] = "application/json" })
             PerformHttpRequest("https://example.com/", function(s) got = s end, "GET", "")
+            PerformHttpRequest("https://example.com/a", function() end, "GET", "", {}, { followLocation = false })
+            PerformHttpRequest("https://example.com/b", function() end, "GET", "", {}, { redirect = "follow" })
             "#,
         )
         .unwrap();
@@ -1363,6 +1365,8 @@ fn perform_http_request_goes_through_the_hosts_http_request_on_the_server_only()
                     json!({"url": "https://example.com/hook", "method": "POST", "body": "{\"a\":1}",
                            "headers": {"Content-Type": "application/json"}}),
                     json!({"url": "https://example.com/", "method": "GET"}),
+                    json!({"url": "https://example.com/a", "method": "GET", "headers": {}, "redirect": "manual"}),
+                    json!({"url": "https://example.com/b", "method": "GET", "headers": {}, "redirect": "follow"}),
                 ]
             );
         } else {

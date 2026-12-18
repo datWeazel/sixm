@@ -601,13 +601,21 @@ function GetHashKey(text) return if raw_type(text) == "number" then text else jo
 -- the request fails, as it would with no connection.
 local sixm_request = SIDE_SERVER and raw_type(http) == "table" and http.request or nil
 local told = false
-function PerformHttpRequest(url, cb, method, data, headers)
+function PerformHttpRequest(url, cb, method, data, headers, options)
     if sixm_request then
+        -- FiveM's `followLocation = false` follows none. Left out, or true,
+        -- only redirects to the same origin are followed: another origin
+        -- needs `redirect = "follow"`.
+        local redirect = nil
+        if raw_type(options) == "table" then
+            redirect = if options.followLocation == false then "manual" else options.redirect
+        end
         sixm_request({
             url = tostring(url),
             method = method,
             headers = if raw_type(headers) == "table" then headers else nil,
             body = if data == nil or data == "" then nil else tostring(data),
+            redirect = redirect,
         }, function(status, body, answer, err)
             if cb then Citizen.CreateThread(function() cb(status, body, answer, err) end) end
         end)
