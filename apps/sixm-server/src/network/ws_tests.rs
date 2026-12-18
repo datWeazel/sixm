@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
-use serde_json::Value as Json;
+use serde_json::{Value as Json, json};
 use sixm_script::Vm;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::tungstenite::Message;
@@ -609,6 +609,10 @@ fn requests_and_sockets_take_turns_in_a_busy_resource() {
     assert!(log(&vm).len() >= 20, "the socket was heard: {:?}", log(&vm));
 }
 
+/// What an open socket of `tight` holds to read its next message: two
+/// messages of 16 KiB (one being put together, one frame) and 64 KiB.
+const READING: usize = 2 * (16 << 10) + (64 << 10);
+
 #[test]
 fn messages_wait_for_room_in_the_byte_budget_and_none_are_lost() {
     let p = peer(None);
@@ -626,16 +630,33 @@ fn messages_wait_for_room_in_the_byte_budget_and_none_are_lost() {
         ),
     )
     .unwrap();
-    // Nobody pumps: 200 messages of 4000 bytes, but only 64 KiB wait.
+    // Nobody pumps: 200 messages of 4000 bytes wait, as many as fit.
     std::thread::sleep(Duration::from_millis(300));
     let (own, _) = session.held();
-    assert!(own > 0 && own <= 64 << 10, "{own}");
+    assert!(own > READING, "{own}");
     let (got, _) = run(&vm, &session, 201);
     let want: Vec<String> = std::iter::once("open".to_owned())
         .chain((0..200).map(|i| format!("{i:04}:4000")))
         .collect();
     assert_eq!(got, want);
-    assert_eq!(session.held(), (0, 0));
+    // All handed over; the socket still holds what it may read next.
+    assert_eq!(session.held(), (READING, READING));
+}
+
+#[test]
+fn an_open_socket_counts_what_it_may_read_before_it_reads() {
+    let p = peer(None);
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", p.port)]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!("{H} ws.connect('ws://127.0.0.1:{}/echo', H())", p.port),
+    )
+    .unwrap();
+    assert_eq!(run(&vm, &session, 1).0, ["open"]);
+    assert_eq!(session.held(), (READING, READING));
 }
 
 #[test]
@@ -646,24 +667,26 @@ fn send_is_refused_when_the_byte_budget_is_full() {
     let session = engine(tight(vec![format!("127.0.0.1:{port}")]))
         .bind(&vm)
         .unwrap();
+    // Each message counts twice: the text, and its frame while it is written.
     vm.load(
         "s",
         &format!(
             "{H} s = ws.connect('ws://127.0.0.1:{port}/', H())
-            r = {{}}
-            for i = 1, 3 do
-                local ok, why = s.send(string.rep('x', 30000))
-                table.insert(r, tostring(ok) .. ':' .. tostring(why))
+            sent, why = 0, nil
+            for i = 1, 40 do
+                local ok, w = s.send(string.rep('x', 16000))
+                if not ok then why = w break end
+                sent += 1
             end"
         ),
     )
     .unwrap();
-    let r = vm.eval("return r").unwrap();
-    assert_eq!(r[0], "true:nil");
-    assert_eq!(r[1], "true:nil");
+    // 608 KiB less the handshake's 64 KiB and some, in pieces of 32000.
+    assert_eq!(vm.eval("return sent").unwrap(), json!(17));
+    let why = vm.eval("return why").unwrap();
     assert!(
-        r[2].as_str().unwrap().contains("([network] queued_bytes)"),
-        "{r}"
+        why.as_str().unwrap().contains("([network] queued_bytes)"),
+        "{why}"
     );
     session.stop();
     // The socket's task lets go of the queue on the network's thread.

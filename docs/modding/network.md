@@ -204,8 +204,10 @@ Each limit is for one resource and can be changed by the owner. The defaults:
 - 4 WebSockets open at once.
 - 64 KiB per message, both ways. 50 messages sent a second, all sockets
   together. 64 messages waiting to go out on one socket.
-- 32 MiB waiting in memory: requests not yet answered, replies and messages
-  your scripts haven't had yet, and messages not yet sent. When it is full,
+- 32 MiB in memory: requests not yet answered, replies (headers and body) and
+  messages your scripts haven't had yet, messages not yet sent, and what each
+  connection may read before the server knows what it is (64 KiB per request,
+  2 × 64 KiB + 64 KiB per open socket). When it is full,
   what comes in waits (the other side is slowed down, nothing is lost), and a
   new request or `send` is refused with `busy: ... ([network] queued_bytes)`.
 

@@ -388,7 +388,10 @@ fn start(
             on.settings.open
         ));
     }
-    let hold = budget.try_take(size).ok_or_else(|| full(on))?;
+    // And what its connection may read before the body.
+    let hold = budget
+        .try_take(size + super::STAGING)
+        .ok_or_else(|| full(on))?;
     if !bucket.take(on.settings.per_second) {
         return Err(format!(
             "rate limited: more than {} requests a second ([network] per_second)",
@@ -597,7 +600,10 @@ fn connect(
             on.settings.sockets
         ));
     }
-    let asked = budget.try_take(size).ok_or_else(|| full(on))?;
+    // And what the handshake's answer may bring.
+    let asked = budget
+        .try_take(size + super::STAGING)
+        .ok_or_else(|| full(on))?;
     let open = Open::take(&on.sockets, MOST_SOCKETS)
         .ok_or_else(|| format!("busy: the server has {MOST_SOCKETS} sockets open"))?;
     let runtime = on.runtime.as_ref().ok_or("the network stopped")?;
@@ -662,7 +668,8 @@ fn handle(
             let (Some(on), Some(budget)) = (&on, &budget) else {
                 return no("closed".into());
             };
-            let Some(hold) = budget.try_take(text.len()) else {
+            // The text, and its frame while it is written.
+            let Some(hold) = budget.try_take(2 * text.len()) else {
                 return no(full(on));
             };
             if !bucket.take(rate) {

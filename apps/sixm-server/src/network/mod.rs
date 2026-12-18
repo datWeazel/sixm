@@ -25,6 +25,10 @@ pub use script::Session;
 pub const MOST_OPEN: usize = 64;
 /// WebSockets open at once on the whole server, all resources together.
 pub const MOST_SOCKETS: usize = 64;
+/// What one connection may read before we know what it is: `hyper`'s buffer
+/// and a reply's head, `tungstenite`'s read buffer and its handshake (which
+/// it caps at 64 KiB itself). Counted in the budget from the start.
+pub const STAGING: usize = 64 << 10;
 
 /// `[network]` as written in `server.toml`.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -113,24 +117,40 @@ impl Settings {
             64 << 10,
             4 << 30,
         )?;
-        // One of each must fit, or it would wait for room forever.
-        let largest = self
-            .request_bytes
-            .max(self.response_bytes)
-            .max(self.message_bytes);
-        if self.queued_bytes < largest {
+        // Every request waiting for room may hold its connection's STAGING,
+        // and every open socket what it may read next. With all of those
+        // held, the largest reply must still fit, or it could wait forever.
+        let need = |open: usize, sockets: usize| {
+            open * STAGING + sockets * self.reading() + self.largest()
+        };
+        let own = need(self.open, self.sockets);
+        if self.queued_bytes < own {
             return Err(format!(
-                "[network] queued_bytes ({}) must hold the largest request, reply and message: at least {largest}",
+                "[network] queued_bytes ({}) must be at least {own} for these limits: open × 65536, sockets × (2 × message_bytes + 65536), and the largest request or reply",
                 self.queued_bytes
             ));
         }
-        if self.server_queued_bytes < self.queued_bytes {
+        let all = need(MOST_OPEN, MOST_SOCKETS).max(self.queued_bytes);
+        if self.server_queued_bytes < all {
             return Err(format!(
-                "[network] server_queued_bytes ({}) must be at least queued_bytes ({})",
-                self.server_queued_bytes, self.queued_bytes
+                "[network] server_queued_bytes ({}) must be at least queued_bytes and {all}: the server's {MOST_OPEN} requests and {MOST_SOCKETS} sockets, and the largest request or reply",
+                self.server_queued_bytes
             ));
         }
         policy::Policy::new(&self.allow, &self.resources)
+    }
+
+    /// What an open socket holds to read its next message: one being put
+    /// together, the frame being read, and the read buffer.
+    fn reading(&self) -> usize {
+        2 * self.message_bytes + STAGING
+    }
+
+    /// The most one request, reply or message sent may take at once.
+    fn largest(&self) -> usize {
+        (self.request_bytes + STAGING)
+            .max(self.response_bytes)
+            .max(2 * self.message_bytes)
     }
 
     fn limits(&self) -> http::Limits {
@@ -143,6 +163,7 @@ impl Settings {
     fn ws_limits(&self, beat: ws::Beat) -> ws::Limits {
         ws::Limits {
             message_bytes: self.message_bytes,
+            reading: self.reading(),
             timeout: Duration::from_millis(self.timeout_ms),
             beat,
         }
@@ -285,6 +306,12 @@ impl Budget {
 impl Hold {
     pub fn bytes(&self) -> usize {
         self.0.num_permits()
+    }
+
+    /// Adds `other`'s bytes to these.
+    pub fn merge(&mut self, other: Hold) {
+        self.0.merge(other.0);
+        self.1.merge(other.1);
     }
 
     /// Gives back all but `bytes`.

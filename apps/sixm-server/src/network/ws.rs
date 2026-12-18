@@ -23,7 +23,7 @@ use tokio_tungstenite::{Connector, WebSocketStream, client_async_tls_with_config
 
 use super::http::Net;
 use super::policy::Url;
-use super::{Budget, Hold};
+use super::{Budget, Hold, STAGING};
 
 /// How long the script waits for the other side's answer to its close.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -52,6 +52,8 @@ impl Default for Beat {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub message_bytes: usize,
+    /// What the socket holds in the budget to read its next message.
+    pub reading: usize,
     /// For all of opening: finding the host, connecting, TLS and handshake.
     pub timeout: Duration,
     pub beat: Beat,
@@ -196,7 +198,8 @@ async fn open(
     }
     let config = WebSocketConfig::default()
         .max_message_size(Some(limits.message_bytes))
-        .max_frame_size(Some(limits.message_bytes));
+        .max_frame_size(Some(limits.message_bytes))
+        .read_buffer_size(STAGING);
     let (ws, _) =
         client_async_tls_with_config(req, tcp, Some(config), Some(Connector::Rustls(net.tls())))
             .await
@@ -209,7 +212,7 @@ async fn open(
     Ok(ws)
 }
 
-type Paying = Pin<Box<dyn Future<Output = (String, Hold)> + Send>>;
+type Paying = Pin<Box<dyn Future<Output = Hold> + Send>>;
 
 async fn talk<S>(
     ws: &mut WebSocketStream<S>,
@@ -223,15 +226,21 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let beat = limits.beat;
-    // A message read, waiting for room in the budget, then for room in the
-    // script's queue. Nothing more is read until both are there, so a slow
-    // script slows the other side instead of filling memory.
+    // Before anything is read, the budget has room for all a message may
+    // take while it is read (`room`). A message read keeps its own size and
+    // waits for room in the script's queue (`waiting`). Nothing more is read
+    // until both are there again, so a slow script slows the other side
+    // instead of filling memory.
+    let mut room: Option<Hold> = None;
     let mut paying: Option<Paying> = None;
     let mut waiting: Option<Event> = None;
     let mut heard = Instant::now();
     let mut pinged = false;
     let broken = |e: tungstenite::Error| End::Fail(format!("the connection broke: {e}"), None);
     loop {
+        if room.is_none() && paying.is_none() && waiting.is_none() {
+            paying = Some(Box::pin(budget.take(limits.reading)));
+        }
         let quiet = heard
             + if pinged {
                 beat.dead_after
@@ -241,9 +250,12 @@ where
         tokio::select! {
             biased;
             s = &mut *shut => return s.map_or(End::Gone, End::Shut),
-            (text, hold) = async { paying.as_mut().expect("paying").await }, if paying.is_some() => {
+            hold = async { paying.as_mut().expect("paying").await }, if paying.is_some() => {
                 paying = None;
-                waiting = Some(Event::Message(text, hold));
+                room = Some(hold);
+                // Not read while waiting: the quiet starts again.
+                heard = Instant::now();
+                pinged = false;
             },
             room = events.reserve(), if waiting.is_some() => match room {
                 Ok(room) => {
@@ -262,14 +274,15 @@ where
                 },
                 None => return End::Gone,
             },
-            m = ws.next(), if waiting.is_none() && paying.is_none() => {
+            m = ws.next(), if room.is_some() => {
                 heard = Instant::now();
                 pinged = false;
                 match m {
                     Some(Ok(Message::Text(t))) => {
                         let text = t.to_string();
-                        let room = budget.take(text.len());
-                        paying = Some(Box::pin(async move { (text, room.await) }));
+                        let mut hold = room.take().expect("room");
+                        hold.keep(text.len());
+                        waiting = Some(Event::Message(text, hold));
                     }
                     Some(Ok(Message::Binary(_))) => {
                         return End::Fail("binary messages are not supported".into(), Some(1003));
@@ -294,7 +307,7 @@ where
                     None => return End::Fail("the connection ended without a close".into(), None),
                 }
             }
-            _ = tokio::time::sleep_until(quiet), if waiting.is_none() && paying.is_none() => {
+            _ = tokio::time::sleep_until(quiet), if room.is_some() => {
                 if pinged {
                     return quiet_end(beat);
                 }

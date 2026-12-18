@@ -796,21 +796,35 @@ fn refusals_bad_options_and_limits_come_back_as_status_0() {
     );
 }
 
-/// Small limits, so a few replies or messages fill the byte budget.
+/// Small limits, so a few replies or messages fill the byte budget:
+/// `queued_bytes` is the least they allow, 608 KiB (4 requests and a socket
+/// reading, 4 × 64 KiB + 2 × 16 KiB + 64 KiB, and a reply of 256 KiB).
 pub(super) fn tight(allow: Vec<String>) -> Settings {
     Settings {
         allow,
-        queued_bytes: 64 << 10,
+        open: 4,
+        sockets: 1,
+        message_bytes: 16 << 10,
         request_bytes: 64 << 10,
-        response_bytes: 64 << 10,
-        message_bytes: 64 << 10,
+        response_bytes: 256 << 10,
+        queued_bytes: 608 << 10,
         ..Settings::default()
     }
 }
 
+/// Pumps until the script's `got` has `n` entries or 5 s passed.
+fn until_got(vm: &Vm, session: &super::Session, n: usize) -> Json {
+    let start = Instant::now();
+    while vm.eval("return #got").unwrap() != json!(n) && start.elapsed() < Duration::from_secs(5) {
+        session.pump_until(vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    vm.eval("return got").unwrap()
+}
+
 #[test]
 fn replies_wait_for_room_in_the_byte_budget_and_none_is_lost() {
-    let s = site(|_| reply("200 OK", &[], &"x".repeat(40_000)));
+    let s = site(|_| reply("200 OK", &[], &"x".repeat(200_000)));
     let vm = vm("r");
     let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
         .bind(&vm)
@@ -829,52 +843,68 @@ fn replies_wait_for_room_in_the_byte_budget_and_none_is_lost() {
     // Nobody pumps: one reply fits, the others wait to be read.
     std::thread::sleep(Duration::from_millis(300));
     let (own, all) = session.held();
-    assert!(own > 0 && own <= 64 << 10, "{own}");
+    assert!(own >= 200_000, "{own}");
     // The server's count has the replies read; the resource's also what is
     // set aside for the ones waiting.
     assert!(all > 0 && all <= own, "{all}");
-    let start = Instant::now();
-    while vm.eval("return #got").unwrap() != json!(4) && start.elapsed() < Duration::from_secs(5) {
-        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
-        std::thread::sleep(Duration::from_millis(5));
-    }
     assert_eq!(
-        vm.eval("return got").unwrap(),
-        json!(["200:40000", "200:40000", "200:40000", "200:40000"])
+        until_got(&vm, &session, 4),
+        json!(["200:200000", "200:200000", "200:200000", "200:200000"])
     );
     assert_eq!(session.held(), (0, 0), "handed over, given back");
 }
 
 #[test]
 fn requests_that_fill_the_byte_budget_still_get_their_replies() {
-    let s = site(|_| reply("200 OK", &[], &"x".repeat(40_000)));
+    let s = site(|_| reply("200 OK", &[], &"x".repeat(200_000)));
     let vm = vm("r");
     let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
         .bind(&vm)
         .unwrap();
-    // Two bodies of 30000 bytes nearly fill the 64 KiB: a reply of 40000
-    // only fits once a request lets go of its own bytes.
+    // Four bodies of 60000 bytes, and what each connection may read at once,
+    // leave less than one reply needs: it only fits once the requests let go
+    // of their own bytes.
     vm.load(
         "s",
         &format!(
             "got = {{}}
-            for i = 1, 2 do
-                http.request({{ url = 'http://127.0.0.1:{}/', method = 'POST', body = string.rep('b', 30000) }},
+            for i = 1, 4 do
+                http.request({{ url = 'http://127.0.0.1:{}/', method = 'POST', body = string.rep('b', 60000) }},
                     function(s, b, h, e) table.insert(got, s .. ':' .. tostring(e)) end)
             end",
             s.port
         ),
     )
     .unwrap();
-    let start = Instant::now();
-    while vm.eval("return #got").unwrap() != json!(2) && start.elapsed() < Duration::from_secs(4) {
-        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
-        std::thread::sleep(Duration::from_millis(5));
-    }
     assert_eq!(
-        vm.eval("return got").unwrap(),
-        json!(["200:nil", "200:nil"])
+        until_got(&vm, &session, 4),
+        json!(["200:nil", "200:nil", "200:nil", "200:nil"])
     );
+}
+
+#[test]
+fn reply_headers_count_in_the_byte_budget() {
+    let big = format!("X-Big: {}", "h".repeat(30_000));
+    let s = site(move |_| reply("200 OK", &[&big], "ok"));
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "got = {{}}
+            http.request('http://127.0.0.1:{}/', function(s, b, h) table.insert(got, #h['x-big']) end)",
+            s.port
+        ),
+    )
+    .unwrap();
+    // Nobody pumps: the reply waits for its script, headers and all.
+    std::thread::sleep(Duration::from_millis(300));
+    let (own, _) = session.held();
+    assert!(own >= 30_000, "{own}");
+    assert_eq!(until_got(&vm, &session, 1), json!([30000]));
+    assert_eq!(session.held(), (0, 0));
 }
 
 #[test]
@@ -947,7 +977,7 @@ fn settings_are_checked_before_the_start() {
                 queued_bytes: 1 << 20,
                 ..Settings::default()
             },
-            "queued_bytes (1048576) must hold the largest request, reply and message",
+            "queued_bytes (1048576) must be at least",
         ),
         (
             Settings {

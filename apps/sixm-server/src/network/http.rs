@@ -21,7 +21,7 @@ use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::policy::{self, Host, Policy, Target, Url};
-use super::{Budget, Hold};
+use super::{Budget, Hold, STAGING};
 
 /// Redirects followed before giving up.
 pub const MAX_REDIRECTS: usize = 5;
@@ -345,7 +345,12 @@ async fn exchange<T>(io: T, req: &Request) -> Result<hyper::Response<hyper::body
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut send, conn) = hyper::client::conn::http1::handshake(TokioIo::new(io))
+    // What it reads before the body is ours is held to STAGING, which the
+    // request counts.
+    let (mut send, conn) = hyper::client::conn::http1::Builder::new()
+        .max_buf_size(STAGING)
+        .max_header_size(STAGING)
+        .handshake(TokioIo::new(io))
         .await
         .map_err(|e| format!("HTTP: {e}"))?;
     // Ends with the request: when the reply is read or dropped.
@@ -382,14 +387,15 @@ impl Reader<'_> {
     /// The reply, once the budget has room for all its body may hold: its
     /// length when given, else `response_bytes`. Room taken in one go, so
     /// half-read replies can't hold it all while none can finish.
-    /// `sent` is let go first: a request waiting for room must not hold
-    /// what the others need.
+    /// `sent` holds the request and its connection's STAGING. The request's
+    /// part is let go first: one waiting for room must not hold what the
+    /// others need. The rest stays for the head and the buffer.
     async fn read(
         &self,
         reply: hyper::Response<hyper::body::Incoming>,
-        sent: Hold,
+        mut sent: Hold,
     ) -> Result<Response, String> {
-        drop(sent);
+        sent.keep(STAGING);
         let most = self.limits.response_bytes;
         let size = match reply.body().size_hint().exact() {
             Some(n) if n > most as u64 => {
@@ -399,9 +405,9 @@ impl Reader<'_> {
             None => most,
         };
         self.room.store(true, Ordering::Relaxed);
-        let hold = self.budget.take(size).await;
+        sent.merge(self.budget.take(size).await);
         self.room.store(false, Ordering::Relaxed);
-        read(reply, most, hold).await
+        read(reply, most, sent).await
     }
 }
 
@@ -433,7 +439,9 @@ async fn read(
             }
         })?;
     let body = body.to_bytes();
-    hold.keep(body.len());
+    // What stays until the script has it: the headers and the body.
+    let head: usize = headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
+    hold.keep(head + body.len());
     Ok(Response {
         status,
         headers,
