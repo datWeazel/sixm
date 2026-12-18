@@ -149,7 +149,13 @@ fn perform(
         .build()
         .unwrap();
     let mut notes = Vec::new();
-    let result = runtime.block_on(net.perform(resource, req, limits, &mut notes));
+    let budget = super::Budget::new(
+        1 << 30,
+        Arc::new(tokio::sync::Semaphore::new(1 << 30)),
+        1 << 30,
+    );
+    let sent = budget.try_take(0).unwrap();
+    let result = runtime.block_on(net.perform(resource, req, sent, limits, &budget, &mut notes));
     (result, notes)
 }
 
@@ -790,6 +796,87 @@ fn refusals_bad_options_and_limits_come_back_as_status_0() {
     );
 }
 
+/// Small limits, so a few replies or messages fill the byte budget.
+pub(super) fn tight(allow: Vec<String>) -> Settings {
+    Settings {
+        allow,
+        queued_bytes: 64 << 10,
+        request_bytes: 64 << 10,
+        response_bytes: 64 << 10,
+        message_bytes: 64 << 10,
+        ..Settings::default()
+    }
+}
+
+#[test]
+fn replies_wait_for_room_in_the_byte_budget_and_none_is_lost() {
+    let s = site(|_| reply("200 OK", &[], &"x".repeat(40_000)));
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "got = {{}}
+            for i = 1, 4 do
+                http.request('http://127.0.0.1:{}/', function(s, b) table.insert(got, s .. ':' .. #b) end)
+            end",
+            s.port
+        ),
+    )
+    .unwrap();
+    // Nobody pumps: one reply fits, the others wait to be read.
+    std::thread::sleep(Duration::from_millis(300));
+    let (own, all) = session.held();
+    assert!(own > 0 && own <= 64 << 10, "{own}");
+    // The server's count has the replies read; the resource's also what is
+    // set aside for the ones waiting.
+    assert!(all > 0 && all <= own, "{all}");
+    let start = Instant::now();
+    while vm.eval("return #got").unwrap() != json!(4) && start.elapsed() < Duration::from_secs(5) {
+        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        vm.eval("return got").unwrap(),
+        json!(["200:40000", "200:40000", "200:40000", "200:40000"])
+    );
+    assert_eq!(session.held(), (0, 0), "handed over, given back");
+}
+
+#[test]
+fn requests_that_fill_the_byte_budget_still_get_their_replies() {
+    let s = site(|_| reply("200 OK", &[], &"x".repeat(40_000)));
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
+        .bind(&vm)
+        .unwrap();
+    // Two bodies of 30000 bytes nearly fill the 64 KiB: a reply of 40000
+    // only fits once a request lets go of its own bytes.
+    vm.load(
+        "s",
+        &format!(
+            "got = {{}}
+            for i = 1, 2 do
+                http.request({{ url = 'http://127.0.0.1:{}/', method = 'POST', body = string.rep('b', 30000) }},
+                    function(s, b, h, e) table.insert(got, s .. ':' .. tostring(e)) end)
+            end",
+            s.port
+        ),
+    )
+    .unwrap();
+    let start = Instant::now();
+    while vm.eval("return #got").unwrap() != json!(2) && start.elapsed() < Duration::from_secs(4) {
+        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        vm.eval("return got").unwrap(),
+        json!(["200:nil", "200:nil"])
+    );
+}
+
 #[test]
 fn a_resource_starts_at_most_per_second_requests_a_second() {
     let port = silent();
@@ -847,6 +934,27 @@ fn settings_are_checked_before_the_start() {
                 ..Settings::default()
             },
             "public hosts always need",
+        ),
+        (
+            Settings {
+                queued_bytes: 1000,
+                ..Settings::default()
+            },
+            "queued_bytes must be 65536 to 1073741824",
+        ),
+        (
+            Settings {
+                queued_bytes: 1 << 20,
+                ..Settings::default()
+            },
+            "queued_bytes (1048576) must hold the largest request, reply and message",
+        ),
+        (
+            Settings {
+                server_queued_bytes: 16 << 20,
+                ..Settings::default()
+            },
+            "server_queued_bytes (16777216) must be at least queued_bytes",
         ),
     ] {
         let e = s.policy().unwrap_err();

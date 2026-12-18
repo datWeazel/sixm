@@ -28,7 +28,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::http::{Redirect, Request, Response};
 use super::policy::{self, Scheme};
 use super::ws::{self, Event};
-use super::{Engine, MOST_OPEN, MOST_SOCKETS, On};
+use super::{Budget, Engine, MOST_OPEN, MOST_SOCKETS, On};
 
 /// The most headers one request may send.
 const MOST_HEADERS: usize = 64;
@@ -74,6 +74,9 @@ pub struct Session {
     /// Whether a socket's event goes before a request's callback next, so
     /// neither kind holds the other up.
     sockets_next: Cell<bool>,
+    /// None with the network off. Only the tests look at it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    budget: Option<Budget>,
 }
 
 impl Session {
@@ -214,7 +217,10 @@ fn deliver(vm: &Vm, cb: Function, result: Result<Response, String>) -> Result<()
                 for (k, v) in r.headers {
                     headers.raw_set(k, v)?;
                 }
-                Ok((r.status, lua.create_string(&r.body)?, headers))
+                let body = lua.create_string(&r.body)?;
+                // In the script's memory now.
+                drop(r.hold);
+                Ok((r.status, body, headers))
             })()
             .map_err(|_| "the reply exceeds the resource's memory".to_owned())
         });
@@ -265,7 +271,8 @@ impl Bucket {
 }
 
 /// Reads `http.request`'s options into a request of at most `most` bytes.
-fn request(options: Value, most: usize) -> Result<Request, String> {
+/// Returns it and its size.
+fn request(options: Value, most: usize) -> Result<(Request, usize), String> {
     let bad = |_: mlua::Error| {
         "http.request: give a url, or a table with url, method, headers, body and redirect"
             .to_owned()
@@ -309,13 +316,16 @@ fn request(options: Value, most: usize) -> Result<Request, String> {
             "http.request: the request is larger than {most} bytes ([network] request_bytes)"
         ));
     }
-    Ok(Request {
-        method,
-        url,
-        headers,
-        body,
-        redirect,
-    })
+    Ok((
+        Request {
+            method,
+            url,
+            headers,
+            body,
+            redirect,
+        },
+        size,
+    ))
 }
 
 /// Reads a script's `headers` table for `what`, leaving out `ours`. Returns
@@ -363,9 +373,10 @@ fn start(
     resource: &str,
     queue: &Queue,
     bucket: &Bucket,
+    budget: &Budget,
     options: Value,
 ) -> Result<State, String> {
-    let req = request(options, on.settings.request_bytes)?;
+    let (req, size) = request(options, on.settings.request_bytes)?;
     let open = queue
         .borrow()
         .iter()
@@ -377,6 +388,7 @@ fn start(
             on.settings.open
         ));
     }
+    let hold = budget.try_take(size).ok_or_else(|| full(on))?;
     if !bucket.take(on.settings.per_second) {
         return Err(format!(
             "rate limited: more than {} requests a second ([network] per_second)",
@@ -388,19 +400,37 @@ fn start(
     let runtime = on.runtime.as_ref().ok_or("the network stopped")?;
     let (tx, rx) = oneshot::channel();
     let (net, limits, resource) = (on.net.clone(), on.settings.limits(), resource.to_owned());
+    let budget = budget.clone();
     let task = runtime.spawn(async move {
         let _open = open;
         let mut notes = Vec::new();
-        let result = net.perform(&resource, req, &limits, &mut notes).await;
+        let result = net
+            .perform(&resource, req, hold, &limits, &budget, &mut notes)
+            .await;
         let _ = tx.send((result, notes));
     });
     Ok(State::Waiting(rx, task.abort_handle()))
+}
+
+/// Why something a script sends is refused: no room in the budget.
+fn full(on: &On) -> String {
+    format!(
+        "busy: the resource has {} bytes waiting ([network] queued_bytes)",
+        on.settings.queued_bytes
+    )
 }
 
 impl Engine {
     /// Gives `vm` its `http` table, and the session its answers come through.
     pub fn bind(&self, vm: &Vm) -> Result<Session, String> {
         let queue: Queue = Default::default();
+        let budget = self.on.as_ref().map(|on| {
+            Budget::new(
+                on.settings.queued_bytes,
+                on.queued.clone(),
+                on.settings.server_queued_bytes,
+            )
+        });
         let on = self.on.clone();
         let resource = vm.name().to_owned();
         let per_second = on.as_ref().map_or(1, |on| on.settings.per_second);
@@ -409,6 +439,7 @@ impl Engine {
             at: Cell::new(Instant::now()),
         };
         let mine = queue.clone();
+        let mut bytes = budget.clone();
         vm.function(
             "http",
             "request",
@@ -419,9 +450,11 @@ impl Engine {
                         "http.request: {MOST_WAITING} callbacks are waiting already"
                     )));
                 }
-                let state = match &on {
-                    None => Err("network off: server.toml has no [network]".to_owned()),
-                    Some(on) => start(on, &resource, &mine, &bucket, options),
+                let state = match (&on, &bytes) {
+                    (Some(on), Some(budget)) => {
+                        start(on, &resource, &mine, &bucket, budget, options)
+                    }
+                    _ => Err("network off: server.toml has no [network]".to_owned()),
                 }
                 .unwrap_or_else(|e| State::Ready((Err(e), Vec::new())));
                 mine.borrow_mut().push_back((cb, state));
@@ -438,6 +471,7 @@ impl Engine {
         });
         let message_bytes = on.as_ref().map_or(0, |on| on.settings.message_bytes);
         let mine = socks.clone();
+        bytes = budget.clone();
         vm.function(
             "ws",
             "connect",
@@ -463,9 +497,9 @@ impl Engine {
                     out: None,
                     shut: None,
                 };
-                let started = match &on {
-                    None => Err("network off: server.toml has no [network]".to_owned()),
-                    Some(on) => connect(on, &resource, &mine, url, options),
+                let started = match (&on, &bytes) {
+                    (Some(on), Some(budget)) => connect(on, &resource, &mine, budget, url, options),
+                    _ => Err("network off: server.toml has no [network]".to_owned()),
                 };
                 match started {
                     Ok((events, out, shut)) => {
@@ -477,7 +511,7 @@ impl Engine {
                 }
                 let sock = Rc::new(RefCell::new(sock));
                 mine.borrow_mut().push(sock.clone());
-                handle(lua, sock, bucket.clone(), rate, message_bytes)
+                handle(lua, sock, bucket.clone(), rate, message_bytes, on.clone(), bytes.clone())
             },
         )?;
         Ok(Session {
@@ -485,6 +519,7 @@ impl Engine {
             socks,
             turn: Cell::new(0),
             sockets_next: Cell::new(false),
+            budget,
         })
     }
 }
@@ -500,7 +535,7 @@ struct Sock {
     /// Refused before it started: the error to give.
     refused: Option<String>,
     /// None once closed.
-    out: Option<mpsc::Sender<String>>,
+    out: Option<mpsc::Sender<ws::Out>>,
     shut: Option<oneshot::Sender<ws::Shut>>,
 }
 
@@ -519,12 +554,13 @@ fn connect(
     on: &On,
     resource: &str,
     socks: &Socks,
+    budget: &Budget,
     url: Value,
     options: Value,
 ) -> Result<
     (
         mpsc::Receiver<Event>,
-        mpsc::Sender<String>,
+        mpsc::Sender<ws::Out>,
         oneshot::Sender<ws::Shut>,
     ),
     String,
@@ -544,7 +580,8 @@ fn connect(
     };
     let (headers, size) = read_headers(headers, "ws.connect", WS_OURS)?;
     let most = on.settings.request_bytes;
-    if size + url.path.len() + url.host_header().len() > most {
+    let size = size + url.path.len() + url.host_header().len();
+    if size > most {
         return Err(format!(
             "ws.connect: the handshake is larger than {most} bytes ([network] request_bytes)"
         ));
@@ -560,6 +597,7 @@ fn connect(
             on.settings.sockets
         ));
     }
+    let asked = budget.try_take(size).ok_or_else(|| full(on))?;
     let open = Open::take(&on.sockets, MOST_SOCKETS)
         .ok_or_else(|| format!("busy: the server has {MOST_SOCKETS} sockets open"))?;
     let runtime = on.runtime.as_ref().ok_or("the network stopped")?;
@@ -567,14 +605,25 @@ fn connect(
     let (out, sent) = mpsc::channel(on.settings.send_queue);
     let (shut, shut_rx) = oneshot::channel();
     let ask = ws::Ask { url, headers };
-    let (net, limits, resource) = (
+    let (net, limits, resource, budget) = (
         on.net.clone(),
         on.settings.ws_limits(on.beat),
         resource.to_owned(),
+        budget.clone(),
     );
     runtime.spawn(async move {
         let _open = open;
-        ws::run(net, resource, ask, limits, events, sent, shut_rx).await;
+        ws::run(
+            net,
+            resource,
+            (ask, asked),
+            limits,
+            budget,
+            events,
+            sent,
+            shut_rx,
+        )
+        .await;
     });
     Ok((heard, out, shut))
 }
@@ -586,6 +635,8 @@ fn handle(
     bucket: Rc<Bucket>,
     rate: u32,
     message_bytes: usize,
+    on: Option<Arc<On>>,
+    budget: Option<Budget>,
 ) -> mlua::Result<Table> {
     let t = lua.create_table()?;
     let mine = sock.clone();
@@ -608,12 +659,18 @@ fn handle(
                     "the message is larger than {message_bytes} bytes ([network] message_bytes)"
                 ));
             }
+            let (Some(on), Some(budget)) = (&on, &budget) else {
+                return no("closed".into());
+            };
+            let Some(hold) = budget.try_take(text.len()) else {
+                return no(full(on));
+            };
             if !bucket.take(rate) {
                 return no(format!(
                     "rate limited: more than {rate} messages a second ([network] messages_per_second)"
                 ));
             }
-            match out.try_send(text) {
+            match out.try_send((text, hold)) {
                 Ok(()) => Ok((true, None)),
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     no("the send queue is full ([network] send_queue)".into())
@@ -661,7 +718,7 @@ fn dispatch(vm: &Vm, sock: &Rc<RefCell<Sock>>, event: Event) -> Result<(), Strin
     };
     let name = match &event {
         Event::Open => "open",
-        Event::Message(_) => "message",
+        Event::Message(..) => "message",
         Event::Close(..) => "close",
         Event::Error(_) => "error",
         Event::Log(_) => return Ok(()),
@@ -671,10 +728,19 @@ fn dispatch(vm: &Vm, sock: &Rc<RefCell<Sock>>, event: Event) -> Result<(), Strin
             return Ok(());
         };
         match event {
-            Event::Message(text) => f.call::<()>(vm.lua().create_string(&text)?),
+            Event::Message(text, _hold) => f.call::<()>(vm.lua().create_string(&text)?),
             Event::Close(code, reason) => f.call::<()>((code, reason)),
             Event::Error(e) => f.call::<()>(e),
             _ => f.call::<()>(()),
         }
     })
+}
+
+// Below the functions: tools/check_docs.py reads this file up to here.
+#[cfg(test)]
+impl Session {
+    /// Bytes held: the resource's and the server's.
+    pub fn held(&self) -> (usize, usize) {
+        self.budget.as_ref().map_or((0, 0), Budget::held)
+    }
 }

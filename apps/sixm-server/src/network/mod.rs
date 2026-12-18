@@ -17,6 +17,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
 pub use script::Session;
 
 /// Requests open at once on the whole server, all resources together.
@@ -52,6 +54,12 @@ pub struct Settings {
     pub messages_per_second: u32,
     /// Messages waiting to be sent on one WebSocket.
     pub send_queue: usize,
+    /// Bytes one resource may have waiting: requests not yet answered,
+    /// replies and messages not yet handed to its scripts, messages not yet
+    /// sent.
+    pub queued_bytes: usize,
+    /// The same for all resources together.
+    pub server_queued_bytes: usize,
 }
 
 impl Default for Settings {
@@ -68,6 +76,8 @@ impl Default for Settings {
             message_bytes: 64 << 10,
             messages_per_second: 50,
             send_queue: 64,
+            queued_bytes: 32 << 20,
+            server_queued_bytes: 256 << 20,
         }
     }
 }
@@ -96,6 +106,30 @@ impl Settings {
             1000,
         )?;
         range("send_queue", self.send_queue as u64, 1, 1024)?;
+        range("queued_bytes", self.queued_bytes as u64, 64 << 10, 1 << 30)?;
+        range(
+            "server_queued_bytes",
+            self.server_queued_bytes as u64,
+            64 << 10,
+            4 << 30,
+        )?;
+        // One of each must fit, or it would wait for room forever.
+        let largest = self
+            .request_bytes
+            .max(self.response_bytes)
+            .max(self.message_bytes);
+        if self.queued_bytes < largest {
+            return Err(format!(
+                "[network] queued_bytes ({}) must hold the largest request, reply and message: at least {largest}",
+                self.queued_bytes
+            ));
+        }
+        if self.server_queued_bytes < self.queued_bytes {
+            return Err(format!(
+                "[network] server_queued_bytes ({}) must be at least queued_bytes ({})",
+                self.server_queued_bytes, self.queued_bytes
+            ));
+        }
         policy::Policy::new(&self.allow, &self.resources)
     }
 
@@ -128,6 +162,8 @@ struct On {
     open: Arc<AtomicUsize>,
     /// WebSockets open on the whole server.
     sockets: Arc<AtomicUsize>,
+    /// Bytes waiting on the whole server.
+    queued: Arc<Semaphore>,
     beat: ws::Beat,
     runtime: Option<tokio::runtime::Runtime>,
 }
@@ -167,16 +203,95 @@ impl Engine {
             .enable_all()
             .build()
             .map_err(|e| format!("network: {e}"))?;
+        let queued = Arc::new(Semaphore::new(settings.server_queued_bytes));
         Ok(Engine {
             on: Some(Arc::new(On {
                 net: Arc::new(net),
                 settings,
                 open: Default::default(),
                 sockets: Default::default(),
+                queued,
                 beat,
                 runtime: Some(runtime),
             })),
         })
+    }
+}
+
+/// The bytes a resource has waiting between the network and its scripts,
+/// counted for it and for the whole server. Each part holds its bytes
+/// ([`Hold`]) until it is handed over or sent. What comes in waits for room,
+/// which slows the other side; what a script sends is refused when there is
+/// none.
+#[derive(Clone)]
+pub struct Budget {
+    own: Arc<Semaphore>,
+    all: Arc<Semaphore>,
+    #[cfg(test)]
+    sizes: (usize, usize),
+}
+
+/// Bytes counted in a [`Budget`], given back when dropped.
+pub struct Hold(OwnedSemaphorePermit, OwnedSemaphorePermit);
+
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Hold({})", self.bytes())
+    }
+}
+
+impl Budget {
+    pub(crate) fn new(own: usize, all: Arc<Semaphore>, _all_size: usize) -> Budget {
+        Budget {
+            #[cfg(test)]
+            sizes: (own, _all_size),
+            own: Arc::new(Semaphore::new(own)),
+            all,
+        }
+    }
+
+    /// `bytes`, once there is room. Never more than the settings let one
+    /// part be, so there always will be.
+    pub fn take(&self, bytes: usize) -> impl Future<Output = Hold> + Send + 'static {
+        let (own, all) = (self.own.clone(), self.all.clone());
+        async move {
+            // Always the resource's first: none waits for the server's while
+            // the server's holder waits for its resource's.
+            let n = u32::try_from(bytes).expect("checked in the settings");
+            let own = own.acquire_many_owned(n).await.expect("never closed");
+            let all = all.acquire_many_owned(n).await.expect("never closed");
+            Hold(own, all)
+        }
+    }
+
+    /// `bytes` now, or none.
+    pub fn try_take(&self, bytes: usize) -> Option<Hold> {
+        let n = u32::try_from(bytes).ok()?;
+        let own = self.own.clone().try_acquire_many_owned(n).ok()?;
+        let all = self.all.clone().try_acquire_many_owned(n).ok()?;
+        Some(Hold(own, all))
+    }
+
+    /// Bytes held: the resource's and the server's.
+    #[cfg(test)]
+    pub fn held(&self) -> (usize, usize) {
+        (
+            self.sizes.0 - self.own.available_permits(),
+            self.sizes.1 - self.all.available_permits(),
+        )
+    }
+}
+
+impl Hold {
+    pub fn bytes(&self) -> usize {
+        self.0.num_permits()
+    }
+
+    /// Gives back all but `bytes`.
+    pub fn keep(&mut self, bytes: usize) {
+        let extra = self.0.num_permits().saturating_sub(bytes);
+        drop(self.0.split(extra));
+        drop(self.1.split(extra));
     }
 }
 

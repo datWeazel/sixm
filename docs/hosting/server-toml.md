@@ -423,6 +423,8 @@ requests and 64 WebSockets open at once.
 | `network.message_bytes` | number | 65536 (64 KiB) | 1024 to 16777216. The most one WebSocket message may hold, sent or received. A larger one to send is refused; a larger one received closes the socket. | `1048576` |
 | `network.messages_per_second` | number | 50 | 1 to 1000. WebSocket messages one resource may send in a second, all its sockets together. | `20` |
 | `network.send_queue` | number | 64 | 1 to 1024. Messages waiting to go out on one WebSocket. When it is full, `send` returns `false`. | `256` |
+| `network.queued_bytes` | number | 33554432 (32 MiB) | 65536 to 1073741824. The bytes one resource may have waiting in memory: requests not yet answered, replies and messages not yet handed to its scripts, messages not yet sent. When it is full, replies and messages wait to be read (the other side waits), and a new request or `send` is refused. Must be at least `request_bytes`, `response_bytes` and `message_bytes`. | `67108864` |
+| `network.server_queued_bytes` | number | 268435456 (256 MiB) | 65536 to 4294967296. The same for all resources together. Must be at least `queued_bytes`. | `536870912` |
 
 The settings are read at start: change them, then restart.
 

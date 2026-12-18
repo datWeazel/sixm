@@ -7,18 +7,21 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::Method;
+use hyper::body::Body as _;
 use hyper::header::{HOST, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::policy::{self, Host, Policy, Target, Url};
+use super::{Budget, Hold};
 
 /// Redirects followed before giving up.
 pub const MAX_REDIRECTS: usize = 5;
@@ -87,13 +90,15 @@ impl Redirect {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Response {
     pub status: u16,
     /// Lowercase names; a name sent more than once is one, its values joined
     /// with `, `.
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
+    /// The body's bytes in the resource's budget, until it is handed over.
+    pub hold: Hold,
 }
 
 /// The public authorities a certificate must come from.
@@ -137,27 +142,46 @@ impl Net {
         }
     }
 
-    /// Runs `req` for `resource`, all of it within `limits.timeout`. Lines
-    /// for the owner's log go to `notes`: the first connection of a resource
-    /// to a host, and the first refusal.
+    /// Runs `req` for `resource`, all of it within `limits.timeout`. `sent`
+    /// holds its bytes in `budget` until the last reply is in; then they are
+    /// given back, and its body is read once `budget` has room. Lines for the
+    /// owner's log go to `notes`: the first connection of a resource to a
+    /// host, and the first refusal.
     pub async fn perform(
         &self,
         resource: &str,
         req: Request,
+        sent: Hold,
         limits: &Limits,
+        budget: &Budget,
         notes: &mut Vec<String>,
     ) -> Result<Response, String> {
         let seconds = limits.timeout.as_secs_f32();
-        tokio::time::timeout(limits.timeout, self.follow(resource, req, limits, notes))
+        let room = AtomicBool::new(false);
+        let at = Reader {
+            limits,
+            budget,
+            room: &room,
+        };
+        tokio::time::timeout(limits.timeout, self.follow(resource, req, sent, &at, notes))
             .await
-            .unwrap_or_else(|_| Err(format!("no answer within {seconds} s")))
+            .unwrap_or_else(|_| {
+                Err(if room.load(Ordering::Relaxed) {
+                    format!(
+                        "no room for the reply within {seconds} s: the resource's replies and messages fill [network] queued_bytes"
+                    )
+                } else {
+                    format!("no answer within {seconds} s")
+                })
+            })
     }
 
     async fn follow(
         &self,
         resource: &str,
         mut req: Request,
-        limits: &Limits,
+        sent: Hold,
+        at: &Reader<'_>,
         notes: &mut Vec<String>,
     ) -> Result<Response, String> {
         let mut hops = 0;
@@ -174,7 +198,7 @@ impl Net {
                 })
                 .flatten();
             let Some(location) = location.filter(|_| req.redirect != Redirect::Manual) else {
-                return read(reply, limits.response_bytes).await;
+                return at.read(reply, sent).await;
             };
             if hops == MAX_REDIRECTS {
                 return Err(format!("more than {MAX_REDIRECTS} redirects"));
@@ -189,7 +213,7 @@ impl Net {
                     notes,
                     || format!("network: a redirect from {from} to {to} was not followed: another origin needs redirect = \"follow\""),
                 );
-                return read(reply, limits.response_bytes).await;
+                return at.read(reply, sent).await;
             }
             drop(reply);
             hops += 1;
@@ -346,9 +370,45 @@ where
         .map_err(|e| format!("HTTP: {e}"))
 }
 
+/// Reads replies into the resource's budget.
+struct Reader<'a> {
+    limits: &'a Limits,
+    budget: &'a Budget,
+    /// Set while waiting for room, so a timeout says so.
+    room: &'a AtomicBool,
+}
+
+impl Reader<'_> {
+    /// The reply, once the budget has room for all its body may hold: its
+    /// length when given, else `response_bytes`. Room taken in one go, so
+    /// half-read replies can't hold it all while none can finish.
+    /// `sent` is let go first: a request waiting for room must not hold
+    /// what the others need.
+    async fn read(
+        &self,
+        reply: hyper::Response<hyper::body::Incoming>,
+        sent: Hold,
+    ) -> Result<Response, String> {
+        drop(sent);
+        let most = self.limits.response_bytes;
+        let size = match reply.body().size_hint().exact() {
+            Some(n) if n > most as u64 => {
+                return Err(format!("the reply is larger than {most} bytes"));
+            }
+            Some(n) => n as usize,
+            None => most,
+        };
+        self.room.store(true, Ordering::Relaxed);
+        let hold = self.budget.take(size).await;
+        self.room.store(false, Ordering::Relaxed);
+        read(reply, most, hold).await
+    }
+}
+
 async fn read(
     reply: hyper::Response<hyper::body::Incoming>,
     most: usize,
+    mut hold: Hold,
 ) -> Result<Response, String> {
     let status = reply.status().as_u16();
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -372,9 +432,12 @@ async fn read(
                 format!("reading the reply: {e}")
             }
         })?;
+    let body = body.to_bytes();
+    hold.keep(body.len());
     Ok(Response {
         status,
         headers,
-        body: body.to_bytes(),
+        body,
+        hold,
     })
 }

@@ -6,6 +6,7 @@
 //! ours too (rustls, ring, the public authorities). Only text messages: a
 //! binary one closes the socket with 1003. Redirects are not followed.
 
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +23,7 @@ use tokio_tungstenite::{Connector, WebSocketStream, client_async_tls_with_config
 
 use super::http::Net;
 use super::policy::Url;
+use super::{Budget, Hold};
 
 /// How long the script waits for the other side's answer to its close.
 const CLOSE_WAIT: Duration = Duration::from_secs(5);
@@ -59,7 +61,8 @@ pub struct Limits {
 #[derive(Debug)]
 pub enum Event {
     Open,
-    Message(String),
+    /// With its bytes in the resource's budget, until it is handed over.
+    Message(String, Hold),
     /// The end of a socket that opened, always last.
     Close(u16, String),
     /// Before `Open`: the end of the socket. After it: followed by `Close`.
@@ -94,15 +97,22 @@ enum End {
     Fail(String, Option<u16>),
 }
 
+/// What a script gives a socket to send: the text, and its bytes in the
+/// resource's budget until it went out.
+pub type Out = (String, Hold);
+
 /// Runs one socket for `resource` until it ends. `events` are the script's,
-/// `out` its messages to send.
+/// `out` its messages to send. `asked` holds the handshake's bytes until it
+/// is done; what comes in waits for room in `budget`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     net: Arc<Net>,
     resource: String,
-    ask: Ask,
+    (ask, asked): (Ask, Hold),
     limits: Limits,
+    budget: Budget,
     events: mpsc::Sender<Event>,
-    mut out: mpsc::Receiver<String>,
+    mut out: mpsc::Receiver<Out>,
     mut shut: oneshot::Receiver<Shut>,
 ) {
     let mut notes = Vec::new();
@@ -111,6 +121,7 @@ pub async fn run(
         // Closed or stopped before it opened: nothing more to say.
         _ = &mut shut => None,
     };
+    drop((ask, asked));
     for line in notes {
         let _ = events.send(Event::Log(line)).await;
     }
@@ -130,7 +141,7 @@ pub async fn run(
         Some(Ok(Ok(ws))) => ws,
     };
     let end = match events.send(Event::Open).await {
-        Ok(()) => talk(&mut ws, &limits, &events, &mut out, &mut shut).await,
+        Ok(()) => talk(&mut ws, &limits, &budget, &events, &mut out, &mut shut).await,
         Err(_) => End::Gone,
     };
     match end {
@@ -144,7 +155,7 @@ pub async fn run(
         End::Shut(s) => {
             // What the script sent before it closed goes first.
             let _ = timeout(CLOSE_WAIT, async {
-                while let Ok(text) = out.try_recv() {
+                while let Ok((text, _hold)) = out.try_recv() {
                     if ws.send(Message::text(text)).await.is_err() {
                         break;
                     }
@@ -198,19 +209,24 @@ async fn open(
     Ok(ws)
 }
 
+type Paying = Pin<Box<dyn Future<Output = (String, Hold)> + Send>>;
+
 async fn talk<S>(
     ws: &mut WebSocketStream<S>,
     limits: &Limits,
+    budget: &Budget,
     events: &mpsc::Sender<Event>,
-    out: &mut mpsc::Receiver<String>,
+    out: &mut mpsc::Receiver<Out>,
     shut: &mut oneshot::Receiver<Shut>,
 ) -> End
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let beat = limits.beat;
-    // A message the script has no room for yet: nothing more is read until
-    // it has, so a slow script slows the other side instead of filling memory.
+    // A message read, waiting for room in the budget, then for room in the
+    // script's queue. Nothing more is read until both are there, so a slow
+    // script slows the other side instead of filling memory.
+    let mut paying: Option<Paying> = None;
     let mut waiting: Option<Event> = None;
     let mut heard = Instant::now();
     let mut pinged = false;
@@ -225,6 +241,10 @@ where
         tokio::select! {
             biased;
             s = &mut *shut => return s.map_or(End::Gone, End::Shut),
+            (text, hold) = async { paying.as_mut().expect("paying").await }, if paying.is_some() => {
+                paying = None;
+                waiting = Some(Event::Message(text, hold));
+            },
             room = events.reserve(), if waiting.is_some() => match room {
                 Ok(room) => {
                     room.send(waiting.take().expect("waiting"));
@@ -235,18 +255,22 @@ where
                 Err(_) => return End::Gone,
             },
             text = out.recv() => match text {
-                Some(text) => match timeout(beat.dead_after, ws.send(Message::text(text))).await {
+                Some((text, _hold)) => match timeout(beat.dead_after, ws.send(Message::text(text))).await {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => return broken(e),
                     Err(_) => return quiet_end(beat),
                 },
                 None => return End::Gone,
             },
-            m = ws.next(), if waiting.is_none() => {
+            m = ws.next(), if waiting.is_none() && paying.is_none() => {
                 heard = Instant::now();
                 pinged = false;
                 match m {
-                    Some(Ok(Message::Text(t))) => waiting = Some(Event::Message(t.to_string())),
+                    Some(Ok(Message::Text(t))) => {
+                        let text = t.to_string();
+                        let room = budget.take(text.len());
+                        paying = Some(Box::pin(async move { (text, room.await) }));
+                    }
                     Some(Ok(Message::Binary(_))) => {
                         return End::Fail("binary messages are not supported".into(), Some(1003));
                     }
@@ -270,7 +294,7 @@ where
                     None => return End::Fail("the connection ended without a close".into(), None),
                 }
             }
-            _ = tokio::time::sleep_until(quiet), if waiting.is_none() => {
+            _ = tokio::time::sleep_until(quiet), if waiting.is_none() && paying.is_none() => {
                 if pinged {
                     return quiet_end(beat);
                 }

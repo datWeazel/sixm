@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use super::tests::{engine, localhost_cert, reply, silent, site, vm};
+use super::tests::{engine, localhost_cert, reply, silent, site, tight, vm};
 use super::ws::Beat;
 use super::{Engine, Session, Settings, http};
 
@@ -87,6 +87,13 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, seen: Arc<Mutex<Vec
                     reason: "bye".into(),
                 })))
                 .await;
+        }
+        "/kilos" => {
+            for i in 0..200 {
+                let _ = ws
+                    .send(Message::text(format!("{i:04}{}", "x".repeat(3996))))
+                    .await;
+            }
         }
         "/many" => {
             for i in 0..200 {
@@ -600,6 +607,71 @@ fn requests_and_sockets_take_turns_in_a_busy_resource() {
         session.pump_until(&vm, Instant::now() + Duration::from_secs(1));
     }
     assert!(log(&vm).len() >= 20, "the socket was heard: {:?}", log(&vm));
+}
+
+#[test]
+fn messages_wait_for_room_in_the_byte_budget_and_none_are_lost() {
+    let p = peer(None);
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", p.port)]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{H} ws.connect('ws://127.0.0.1:{}/kilos', H({{ message = function(t)
+                table.insert(log, t:sub(1, 4) .. ':' .. #t)
+            end }}))",
+            p.port
+        ),
+    )
+    .unwrap();
+    // Nobody pumps: 200 messages of 4000 bytes, but only 64 KiB wait.
+    std::thread::sleep(Duration::from_millis(300));
+    let (own, _) = session.held();
+    assert!(own > 0 && own <= 64 << 10, "{own}");
+    let (got, _) = run(&vm, &session, 201);
+    let want: Vec<String> = std::iter::once("open".to_owned())
+        .chain((0..200).map(|i| format!("{i:04}:4000")))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(session.held(), (0, 0));
+}
+
+#[test]
+fn send_is_refused_when_the_byte_budget_is_full() {
+    // The handshake never ends: what is sent waits in the queue.
+    let port = silent();
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{port}")]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{H} s = ws.connect('ws://127.0.0.1:{port}/', H())
+            r = {{}}
+            for i = 1, 3 do
+                local ok, why = s.send(string.rep('x', 30000))
+                table.insert(r, tostring(ok) .. ':' .. tostring(why))
+            end"
+        ),
+    )
+    .unwrap();
+    let r = vm.eval("return r").unwrap();
+    assert_eq!(r[0], "true:nil");
+    assert_eq!(r[1], "true:nil");
+    assert!(
+        r[2].as_str().unwrap().contains("([network] queued_bytes)"),
+        "{r}"
+    );
+    session.stop();
+    // The socket's task lets go of the queue on the network's thread.
+    let start = Instant::now();
+    while session.held() != (0, 0) && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.held(), (0, 0), "stopping gives everything back");
 }
 
 #[test]
