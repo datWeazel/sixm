@@ -54,7 +54,7 @@ fn optional_online_fixture() {
         let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let l = lines.clone();
         let r = Resources::configured(crate::database::Engine::new(base.join("data"), Default::default()),
-            &server, root.clone(), Admins::default(), Default::default(), true, move |s| l.lock().unwrap().push(s));
+            Default::default(), &server, root.clone(), Admins::default(), Default::default(), true, move |s| l.lock().unwrap().push(s));
         let c = Client::connect(&server.addr.to_string(), "racer", Identity::load_or_create(&key).unwrap()).unwrap();
         until("joined", || c.view().id.is_some());
         let await_cash = |expected: i64| {

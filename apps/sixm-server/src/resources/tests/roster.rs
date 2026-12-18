@@ -57,6 +57,7 @@ fn the_player_list_gets_levels_from_online() {
     let l = lines.clone();
     let r = Resources::configured(
         crate::database::Engine::new(base.join("data"), Default::default()),
+        Default::default(),
         &server,
         root.clone(),
         Admins::default(),

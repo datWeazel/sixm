@@ -1357,6 +1357,7 @@ fn a_server_setting_never_reaches_a_players_game_unless_the_host_lists_it_for_pl
     let l = lines.clone();
     let _r = Resources::configured(
         crate::database::Engine::new(root.join("data"), Default::default()),
+        Default::default(),
         &server,
         root.clone(),
         Admins::default(),
@@ -2083,6 +2084,7 @@ fn admins_lines_carry_their_tag_and_each_admin_sets_their_own() {
         let db = crate::database::Engine::new(root.join("data"), Default::default());
         let resources = Resources::configured(
             db,
+            Default::default(),
             &server,
             dir.clone(),
             admins.clone(),

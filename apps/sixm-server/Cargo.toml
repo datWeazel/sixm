@@ -27,10 +27,20 @@ webpki-roots = "1.0"
 futures-util = { version = "0.3", default-features = false }
 getrandom = "0.4"
 bytes = "1"
+# Server scripts' web requests ([network]): HTTP/1.1 over connections we open
+# ourselves to checked addresses, TLS with rustls and ring.
+hyper = { version = "1.13", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
+http-body-util = "0.1.5"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 # The server's radio station (`station`): MP3 decoding, pure Rust (a port of
 # minimp3, MIT or Apache-2.0, no dependencies), and Opus as player voice has it.
 nanomp3-core = { version = "=0.2.0", default-features = false }
 opus-pure = "=0.2.4"
+
+[dev-dependencies]
+# A certificate for the local HTTPS test server.
+rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
 
 [lints]
 workspace = true

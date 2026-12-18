@@ -201,6 +201,9 @@ impl<'de> serde::Deserialize<'de> for Anticheat {
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)] pub database: crate::database::Settings,
+    /// `[network]`: the hosts server scripts may reach. Without it, none.
+    #[serde(default)]
+    network: Option<crate::network::Settings>,
     who: Option<Who>,
     open_port: Option<bool>,
     introduce: Option<bool>,
@@ -456,6 +459,14 @@ impl Config {
     }
 
     /// `[discord] app` checked: a Discord application ID (digits) or none.
+    /// `[network]`, its entries and limits checked: an error stops the start.
+    pub fn network(&self) -> Result<Option<crate::network::Settings>, String> {
+        if let Some(n) = &self.network {
+            n.policy()?;
+        }
+        Ok(self.network.clone())
+    }
+
     pub fn discord(&self) -> Result<Option<u64>, String> {
         let Some(app) = self.discord.app.as_deref().map(str::trim) else {
             return Ok(None);

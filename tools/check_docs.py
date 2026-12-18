@@ -45,6 +45,10 @@ def server_keys():
         # A table of its own ([list], [fluxer], [admin_tag], [discord]): its keys, as name.key.
         if ty in ("ListConfig", "FluxerConfig", "AdminTagConfig", "DiscordConfig"):
             yield from (name + "." + key for key, _ in fields(rf"^struct {ty} \{{"))
+        elif ty.strip() == "Option<crate::network::Settings>":
+            # [network]: its keys, as network.key.
+            net = block(read("apps/sixm-server/src/network/mod.rs"), r"^pub struct Settings \{")
+            yield from (name + "." + key for key in re.findall(r'^\s*pub (\w+):', net, re.M))
         elif ty.strip().endswith("proto::ConsoleAccess"):
             # [console] is the protocol's own type: the game is told it too.
             proto = block(read("crates/larp-net/src/proto.rs"), r"^pub struct ConsoleAccess \{")
@@ -77,7 +81,7 @@ def api_functions():
     names = set()
     for path in ("apps/sixm-server/src/resources.rs", "apps/sixm-server/src/resources/doors.rs",
                  "mods/sixm/src/resources.rs", "mods/sixm/src/ipl_test.rs", "crates/sixm-script/src/lib.rs",
-                 "apps/sixm-server/src/resources/maps.rs"):
+                 "apps/sixm-server/src/resources/maps.rs", "apps/sixm-server/src/network/script.rs"):
         src = read(path).split("#[cfg(test)]", 1)[0]
         for table, fn in re.findall(r'\b(?:vm|self)\.function\(\s*"([\w]*)"\s*,\s*"(\w+)"', src):
             if not table.startswith("__"):

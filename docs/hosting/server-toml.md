@@ -317,6 +317,95 @@ are already here are not affected.
 ### Resource database
 Optional [database] settings and limits: [database guide](../modding/database.md).
 
+## Web requests from scripts ([network])
+
+Without `[network]`, your server's scripts reach nothing on the network:
+`http.request` and `PerformHttpRequest` fail with status 0. With it, they
+reach only the hosts you list. Scripts in a player's game and resource pages
+never get any network.
+
+```toml
+[network]
+allow = ["discord.com"]
+
+[network.resources]
+panel = ["api.example.com"]
+bridge = ["127.0.0.1:4000"]
+```
+
+- `allow` is for every resource.
+- A host under `[network.resources]` is only for the resources that list it.
+- A resource may reach both: all of `allow` plus its own. Nothing needs to be
+  written twice. Here `panel` reaches `discord.com` and `api.example.com`,
+  `bridge` reaches `discord.com` and `127.0.0.1:4000`, and every other
+  resource only `discord.com`.
+- The same host and port in `allow` and under `[network.resources]` stops
+  startup, and the message names it.
+
+**An entry is a host and a port.** Write the port, or a scheme that gives it:
+
+| Entry | Frees |
+| --- | --- |
+| `discord.com` | `discord.com`, port 443 |
+| `api.example.com:8443` | that port only |
+| `https://api.example.com` or `wss://api.example.com` | port 443 (for both https and wss) |
+| `http://192.168.1.5` or `ws://192.168.1.5` | port 80 (for both http and ws) |
+| `127.0.0.1:4000`, `localhost:4000`, `[::1]:4000` | that address and port |
+
+The scheme only gives the port: `https://api.example.com` also lets a script
+open `wss://api.example.com`. Only `http`, `https`, `ws` and `wss` are taken;
+another scheme stops startup. Names are compared in lowercase.
+
+**Public hosts are always encrypted.** A script reaches a host on the internet
+only with `https://` or `wss://`, and its certificate must be valid. An
+unencrypted entry for a public host, such as `http://example.com`, stops
+startup. Unencrypted `http://` and `ws://` work only to your own machine and
+local network, and only to addresses you list word for word.
+
+**Your own machine and network need their address.** `localhost`, `127.0.0.1`
+and private addresses (`192.168.x.x`, `10.x.x.x`, `fd00::...`) are reached only
+when an entry names that address and its port. A public name that leads to a
+private address is refused: a script can't reach into your network through a
+name. A name is looked up once per request, and only the addresses checked are
+connected to. `localhost` and `127.0.0.1` are different entries.
+
+**No paths, no wildcards.** An entry such as `https://example.com/panel/` stops
+startup, and `*.example.com` is not taken. To let different resources reach
+different services, give each service its own port or host name. For example,
+behind a reverse proxy on this machine, with services on 3001, 3002 and 3003:
+
+```toml
+[network]
+allow = ["127.0.0.1:3003"]          # every resource
+
+[network.resources]
+panel = ["127.0.0.1:3001"]          # only panel
+bridge = ["127.0.0.1:3002"]         # only bridge
+```
+
+Redirects are followed (at most 5), and each one is checked like the first
+request. A redirect to another host drops the `Authorization` and `Cookie`
+headers.
+
+The server window says once when a resource first connects to a host, and
+once when a host is refused for a resource, with the reason. Once means once
+while the server runs: restarting the resource doesn't say it again.
+
+Limits, each for one resource unless it says otherwise. A request over one
+fails with status 0. The whole server has at most 64 requests open at once.
+
+| Key | Type | Default | Allowed values and effect | Example value |
+| --- | --- | --- | --- | --- |
+| `network.allow` | list | empty | Entries every resource may reach, as above. | `["discord.com"]` |
+| `network.resources` | table | empty | `[network.resources]`: a resource name to the entries only it may reach. | `bridge = ["127.0.0.1:4000"]` |
+| `network.open` | number | 16 | 1 to 64. Requests one resource may have open at once. | `8` |
+| `network.per_second` | number | 10 | 1 to 1000. Requests one resource may start in a second. | `5` |
+| `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. | `65536` |
+| `network.response_bytes` | number | 4194304 (4 MiB) | 1024 to 67108864. The most of a reply's body taken; a larger one fails. | `1048576` |
+| `network.timeout_ms` | number | 30000 | 1000 to 300000. The longest one request may take, all of it: finding the host, connecting, redirects and the reply. | `10000` |
+
+The settings are read at start: change them, then restart.
+
 ## Optional game mode
 
 Add `optional = ["online"]` at the top level of `server.toml` and restart for

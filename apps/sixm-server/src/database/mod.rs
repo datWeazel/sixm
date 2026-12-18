@@ -701,6 +701,7 @@ on("resource_stopping",function() db.run("INSERT INTO saves VALUES(8)") end)"#,
         let engine = Engine::new(tmp.0.clone(), Settings::default());
         let resources = Resources::configured(
             engine,
+            Default::default(),
             &server,
             folder,
             Default::default(),

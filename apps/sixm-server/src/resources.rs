@@ -546,6 +546,7 @@ impl Resources {
     pub fn start(server: &larp_net::server::Server, dir: PathBuf, admins: Admins, log: impl Fn(String) + Send + 'static) -> Resources {
         Self::configured(
             crate::database::Engine::new(dir.join("../data"), Default::default()),
+            Default::default(),
             server,
             dir,
             admins,
@@ -556,6 +557,7 @@ impl Resources {
     }
     pub fn configured(
         db: crate::database::Engine,
+        net: crate::network::Engine,
         server: &larp_net::server::Server,
         dir: PathBuf,
         admins: Admins,
@@ -576,6 +578,7 @@ impl Resources {
             .spawn(move || {
                 Host::new(
                     db,
+                    net,
                     handle,
                     dir,
                     admins,
@@ -627,6 +630,8 @@ impl Drop for Cars {
 
 struct Running {
     db: crate::database::Session,
+    /// Its web requests: called off when it stops.
+    net: crate::network::Session,
     lease: registry::Lease,
     _cars: Cars,
     vm: std::rc::Rc<Vm>,
@@ -642,6 +647,7 @@ struct Host {
     doors: std::rc::Rc<std::cell::RefCell<doors::Doors>>,
     online: bool,
     db: crate::database::Engine,
+    net: crate::network::Engine,
     session: std::rc::Rc<std::cell::Cell<Option<(Option<u64>, Instant)>>>,
     handle: Handle,
     dir: PathBuf,
@@ -1012,6 +1018,7 @@ fn good_name(name: &str) -> bool {
 impl Host {
     fn new(
         db: crate::database::Engine,
+        net: crate::network::Engine,
         handle: Handle,
         dir: PathBuf,
         admins: Admins,
@@ -1023,6 +1030,7 @@ impl Host {
             doors: Default::default(),
             online,
             db,
+            net,
             session: Default::default(),
             handle,
             dir,
@@ -1106,6 +1114,12 @@ impl Host {
                     break;
                 }
             }
+            let until = Instant::now() + Duration::from_millis(2);
+            for (name, resource) in &self.running {
+                for line in resource.net.pump_until(&resource.vm, until) {
+                    (self.log)(format!("[{name}] {line}"));
+                }
+            }
             for (name, r) in &self.running {
                 for e in r.vm.tick() {
                     (self.log)(format!("[{name}] error: {e}"));
@@ -1137,6 +1151,7 @@ impl Host {
                 for resource in self.running.values() {
                     resource.vm.fire("resource_stopping", &[]);
                     resource.db.stop();
+                    resource.net.stop();
                 }
                 self.db.settle(done);
             }
@@ -1522,6 +1537,7 @@ impl Host {
                 // After its last callback, which may still set a limit.
                 self.limits.borrow_mut().stopped(r.owner);
                 r.db.stop();
+                r.net.stop();
                 if r.has_client {
                     self.handle.stop_resource(name);
                 }
@@ -1573,6 +1589,7 @@ impl Host {
             maps::bind(&vm, &manifest, &bundle.files)?;
             if fx.is_none(){ areas::bind(&vm, lease.0.clone(), self.handle.clone())?; }
             let db = self.db.bind(&vm)?;
+            let net = self.net.bind(&vm)?;
             store_api(&vm, dir.join("store.json"))?;
             if name == "weapons" {
                 vm.set("weapon_list", read(&dir, "weapons.txt")?)?;
@@ -1617,6 +1634,7 @@ impl Host {
             }
             Ok(Running {
                 db,
+                net,
                 lease,
                 vm: std::rc::Rc::new(vm),
                 manifest,
@@ -1637,6 +1655,7 @@ impl Host {
                     // After its last callback, which may still set a limit.
                     self.limits.borrow_mut().stopped(old.owner);
                     old.db.stop();
+                    old.net.stop();
                 }
                 if had_client && !r.has_client {
                     self.handle.stop_resource(name);
@@ -2741,6 +2760,7 @@ end)
             .spawn(move || {
                 Host::new(
                     crate::database::Engine::new(dir.join("../data"), Default::default()),
+                    Default::default(),
                     handle,
                     dir,
                     Admins::default(),
