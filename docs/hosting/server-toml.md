@@ -323,7 +323,8 @@ Without `[network]`, your server's scripts reach nothing on the network:
 `http.request` and `PerformHttpRequest` fail with status 0, and `ws.connect`
 with an error. With it, they reach only the hosts you list, for web requests
 and WebSockets alike. Scripts in a player's game and resource pages
-never get any network.
+never get any network. For modders, the [network guide](../modding/network.md)
+shows how scripts use it.
 
 ```toml
 [network]
@@ -342,6 +343,9 @@ bridge = ["127.0.0.1:4000"]
   resource only `discord.com`.
 - The same host and port in `allow` and under `[network.resources]` stops
   startup, and the message names it.
+- The name under `[network.resources]` is the resource's folder name. A name
+  no resource has is not an error: check the spelling if a resource is
+  refused.
 
 **An entry is a host and a port.** Write the port, or a scheme that gives it:
 
@@ -409,7 +413,7 @@ requests and 64 WebSockets open at once.
 | `network.resources` | table | empty | `[network.resources]`: a resource name to the entries only it may reach. | `bridge = ["127.0.0.1:4000"]` |
 | `network.open` | number | 16 | 1 to 64. Requests one resource may have open at once. | `8` |
 | `network.per_second` | number | 10 | 1 to 1000. Requests one resource may start in a second. | `5` |
-| `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. | `65536` |
+| `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. For a WebSocket, its opening: address and headers. | `65536` |
 | `network.response_bytes` | number | 4194304 (4 MiB) | 1024 to 67108864. The most of a reply's body taken; a larger one fails. | `1048576` |
 | `network.timeout_ms` | number | 30000 | 1000 to 300000. The longest one request may take, all of it: finding the host, connecting, redirects and the reply. For a WebSocket, the longest opening it may take. | `10000` |
 | `network.sockets` | number | 4 | 1 to 16. WebSockets one resource may have open at once. | `2` |
