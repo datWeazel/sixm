@@ -155,21 +155,7 @@ impl Net {
         notes: &mut Vec<String>,
     ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
         let target = &req.url.target;
-        let at = match self.reach(resource, &req.url).await {
-            Ok(at) => at,
-            Err(e) => {
-                self.note(resource, target, false, notes, || {
-                    format!("network: refused: {e}")
-                });
-                return Err(e);
-            }
-        };
-        self.note(resource, target, true, notes, || {
-            format!("network: first connection to {target}")
-        });
-        let tcp = connect(&at)
-            .await
-            .map_err(|e| format!("could not connect to {target}: {e}"))?;
+        let tcp = self.dial(resource, &req.url, notes).await?;
         if !req.url.scheme.tls() {
             return exchange(tcp, req).await;
         }
@@ -185,6 +171,38 @@ impl Net {
             .await
             .map_err(|e| format!("TLS with {target}: {e}"))?;
         exchange(tls, req).await
+    }
+
+    /// A connection to `url`'s host for `resource`: checked, looked up once,
+    /// to the addresses checked. Logs the first connection and the first
+    /// refusal of a resource to a host.
+    pub async fn dial(
+        &self,
+        resource: &str,
+        url: &Url,
+        notes: &mut Vec<String>,
+    ) -> Result<tokio::net::TcpStream, String> {
+        let target = &url.target;
+        let at = match self.reach(resource, url).await {
+            Ok(at) => at,
+            Err(e) => {
+                self.note(resource, target, false, notes, || {
+                    format!("network: refused: {e}")
+                });
+                return Err(e);
+            }
+        };
+        self.note(resource, target, true, notes, || {
+            format!("network: first connection to {target}")
+        });
+        connect(&at)
+            .await
+            .map_err(|e| format!("could not connect to {target}: {e}"))
+    }
+
+    /// The TLS setup every connection uses.
+    pub fn tls(&self) -> Arc<rustls::ClientConfig> {
+        self.tls.clone()
     }
 
     /// The checked addresses for `url`, looked up once.

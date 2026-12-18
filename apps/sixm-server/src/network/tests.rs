@@ -17,12 +17,12 @@ use super::{Engine, Settings};
 
 /// A web server on 127.0.0.1: every connection gets `answer(request)`, and
 /// each request it had is kept, its head and body as text.
-struct Site {
-    port: u16,
-    asked: Arc<Mutex<Vec<String>>>,
+pub(super) struct Site {
+    pub(super) port: u16,
+    pub(super) asked: Arc<Mutex<Vec<String>>>,
 }
 
-fn site(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> Site {
+pub(super) fn site(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> Site {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -41,7 +41,7 @@ fn site(answer: impl Fn(&str) -> Vec<u8> + Send + 'static) -> Site {
 }
 
 /// A server that takes connections and never answers.
-fn silent() -> u16 {
+pub(super) fn silent() -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -78,7 +78,7 @@ fn read_request(stream: &mut TcpStream) -> Option<String> {
     }
 }
 
-fn reply(status: &str, headers: &[&str], body: &str) -> Vec<u8> {
+pub(super) fn reply(status: &str, headers: &[&str], body: &str) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
         body.len()
@@ -401,8 +401,9 @@ fn redirects_are_checked_and_what_proves_who_we_are_stays_with_the_first_host() 
     assert!(e.contains("more than 5 redirects"), "{e}");
 }
 
-/// An HTTPS server for `localhost`, and the authority its certificate needs.
-fn tls_site() -> (u16, rustls::RootCertStore) {
+/// A TLS server's setup for `localhost`, and the authority its certificate
+/// needs.
+pub(super) fn localhost_cert() -> (Arc<rustls::ServerConfig>, rustls::RootCertStore) {
     let made = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
     let cert = made.cert.der().clone();
     let key = rustls::pki_types::PrivateKeyDer::try_from(made.signing_key.serialize_der()).unwrap();
@@ -414,7 +415,14 @@ fn tls_site() -> (u16, rustls::RootCertStore) {
     .with_no_client_auth()
     .with_single_cert(vec![cert.clone()], key)
     .unwrap();
-    let config = Arc::new(config);
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    (Arc::new(config), roots)
+}
+
+/// An HTTPS server for `localhost`, and the authority its certificate needs.
+fn tls_site() -> (u16, rustls::RootCertStore) {
+    let (config, roots) = localhost_cert();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -431,8 +439,6 @@ fn tls_site() -> (u16, rustls::RootCertStore) {
             }
         }
     });
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add(cert).unwrap();
     (port, roots)
 }
 
@@ -466,7 +472,7 @@ fn https_checks_the_certificate() {
 
 // The scripts' side -------------------------------------------------------
 
-fn vm(name: &str) -> Vm {
+pub(super) fn vm(name: &str) -> Vm {
     Vm::new(name, VmLimits::SERVER, |_| {}).unwrap()
 }
 
@@ -487,7 +493,7 @@ fn wait(vm: &Vm, session: &super::Session) -> (Json, Vec<String>) {
 
 const KEEP: &str = "function(s, b, h, e) got = { s = s, b = b, h = h, e = e } end";
 
-fn engine(settings: Settings) -> Engine {
+pub(super) fn engine(settings: Settings) -> Engine {
     let policy = settings.policy().unwrap();
     Engine::with(settings, Net::new(policy, http::tls_roots())).unwrap()
 }
@@ -578,7 +584,10 @@ fn refusals_bad_options_and_limits_come_back_as_status_0() {
     let session = engine(settings).bind(&vm).unwrap();
     for (call, why) in [
         ("http.request('http://127.0.0.1:1/', cb)", "not allowed"),
-        ("http.request('http://discord.com/', cb)", "public hosts need https://"),
+        (
+            "http.request('http://discord.com/', cb)",
+            "public hosts need https://",
+        ),
         ("http.request('ftp://x/', cb)", "http:// or https://"),
         (
             "http.request({ url = 'http://127.0.0.1:1/', method = 'CONNECT' }, cb)",

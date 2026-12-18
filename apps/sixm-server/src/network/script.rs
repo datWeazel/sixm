@@ -5,6 +5,11 @@
 //! callback gets `(status, body, headers, error)`; a request that was refused
 //! or failed before a reply gets status 0, no body and the reason, as FiveM
 //! scripts expect. Every callback comes in a later tick, never during the call.
+//!
+//! `ws.connect(url, options?, handlers)`: a WebSocket, returned at once as
+//! `{send, close}`. `options` may have `headers`; `handlers` may have `open`,
+//! `message(text)`, `close(code, reason)` and `error(err)`, all called in a
+//! later tick. `send(text)` gives `true`, or `false` and why.
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -18,20 +23,38 @@ use hyper::Method;
 use hyper::header::{HeaderName, HeaderValue};
 use mlua::{Function, Table, Value};
 use sixm_script::Vm;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use super::http::{Request, Response};
 use super::policy::{self, Scheme};
-use super::{Engine, MOST_OPEN, On};
+use super::ws::{self, Event};
+use super::{Engine, MOST_OPEN, MOST_SOCKETS, On};
 
 /// The most headers one request may send.
 const MOST_HEADERS: usize = 64;
-/// Callbacks run in one go, so many answers at once don't hold the tick.
+/// Callbacks run in one go, requests' and sockets' together, so many
+/// answers at once don't hold the tick.
 const PER_PUMP: usize = 8;
-/// Callbacks one resource may have waiting, answered or not. Past it, a call
-/// is an error in the script at once: a loop that never yields can't fill
-/// the server's memory with refusals.
+/// Callbacks one resource may have waiting, answered or not, and sockets it
+/// may have, refused or not. Past it, a call is an error in the script at
+/// once: a loop that never yields can't fill the server's memory with
+/// refusals.
 const MOST_WAITING: usize = 256;
+/// What one socket may have waiting for its script before it stops reading.
+const SOCKET_EVENTS: usize = 64;
+/// The headers a request sets itself; a script's are dropped.
+const HTTP_OURS: &[&str] = &["host", "content-length", "transfer-encoding", "connection"];
+/// The headers a WebSocket handshake sets itself.
+const WS_OURS: &[&str] = &[
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "upgrade",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-extensions",
+];
 
 type Outcome = (Result<Response, String>, Vec<String>);
 
@@ -42,38 +65,104 @@ enum State {
 
 type Queue = Rc<RefCell<VecDeque<(Function, State)>>>;
 
-/// One running resource's requests.
+/// One running resource's requests and sockets.
 pub struct Session {
     queue: Queue,
+    socks: Socks,
+    /// The socket asked first next time, so a busy one doesn't hold the rest.
+    turn: Cell<usize>,
 }
 
 impl Session {
-    /// Calls its requests off: their callbacks never come.
+    /// Calls its requests off and closes its sockets (1001): their callbacks
+    /// never come.
     pub fn stop(&self) {
         for (_, state) in self.queue.borrow_mut().drain(..) {
             if let State::Waiting(_, task) = state {
                 task.abort();
             }
         }
+        for sock in self.socks.borrow_mut().drain(..) {
+            let mut sock = sock.borrow_mut();
+            if let Some(shut) = sock.shut.take() {
+                let _ = shut.send(ws::Shut {
+                    code: 1001,
+                    reason: String::new(),
+                    going_away: true,
+                });
+            }
+            sock.end();
+        }
     }
 
-    /// Runs the callbacks of answers that came, until `until`. Returns the
-    /// lines for the owner's log.
+    /// Runs the callbacks of answers and messages that came, until `until`.
+    /// Returns the lines for the owner's log.
     pub fn pump_until(&self, vm: &Vm, until: Instant) -> Vec<String> {
         let mut lines = Vec::new();
-        for _ in 0..PER_PUMP {
-            if Instant::now() >= until {
-                break;
-            }
+        let mut done = 0;
+        while done < PER_PUMP && Instant::now() < until {
             let Some((cb, (result, notes))) = self.next() else {
                 break;
             };
+            done += 1;
             lines.extend(notes);
             if let Err(e) = deliver(vm, cb, result) {
                 lines.push(format!("http callback: {e}"));
             }
         }
+        while done < PER_PUMP && Instant::now() < until {
+            let Some((sock, event)) = self.next_event() else {
+                break;
+            };
+            if let Event::Log(line) = event {
+                lines.push(line);
+                continue;
+            }
+            done += 1;
+            if let Err(e) = dispatch(vm, &sock, event) {
+                lines.push(format!("ws callback: {e}"));
+            }
+        }
         lines
+    }
+
+    /// The next thing a socket brought, taking turns between sockets.
+    /// Sockets that ended leave the list.
+    fn next_event(&self) -> Option<(Rc<RefCell<Sock>>, Event)> {
+        let mut socks = self.socks.borrow_mut();
+        let n = socks.len();
+        for k in 0..n {
+            let i = (self.turn.get() + k) % n;
+            let mut s = socks[i].borrow_mut();
+            let event = if let Some(e) = s.refused.take() {
+                Some(Event::Error(e))
+            } else if let Some(rx) = s.events.as_mut() {
+                match rx.try_recv() {
+                    Ok(event) => Some(event),
+                    Err(mpsc::error::TryRecvError::Empty) => None,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        s.events = None;
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(event) = event {
+                drop(s);
+                self.turn.set(i + 1);
+                return Some((socks[i].clone(), event));
+            }
+        }
+        socks.retain(|s| {
+            let mut s = s.borrow_mut();
+            let live = s.events.is_some() || s.refused.is_some();
+            if !live {
+                s.end();
+            }
+            live
+        });
+        None
     }
 
     fn next(&self) -> Option<(Function, Outcome)> {
@@ -125,14 +214,14 @@ fn deliver(vm: &Vm, cb: Function, result: Result<Response, String>) -> Result<()
     })
 }
 
-/// A request open on the whole server, given back when it ends.
+/// A request or socket open on the whole server, given back when it ends.
 struct Open(Arc<AtomicUsize>);
 
 impl Open {
-    fn take(count: &Arc<AtomicUsize>) -> Option<Open> {
+    fn take(count: &Arc<AtomicUsize>, most: usize) -> Option<Open> {
         count
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                (n < MOST_OPEN).then_some(n + 1)
+                (n < most).then_some(n + 1)
             })
             .ok()
             .map(|_| Open(count.clone()))
@@ -190,39 +279,8 @@ fn request(options: Value, most: usize) -> Result<Request, String> {
             .filter(|m| *m != Method::CONNECT && *m != Method::TRACE)
             .ok_or_else(|| format!("http.request: {m} is not a method"))?,
     };
-    let mut size = url.path.len() + url.host_header().len();
-    let mut list = Vec::new();
-    let pairs: Vec<_> = headers
-        .map(|t| t.pairs::<String, Value>().collect())
-        .unwrap_or_default();
-    for pair in pairs {
-        let (name, value) =
-            pair.map_err(|_| "http.request: header names and values are strings")?;
-        let value = match value {
-            Value::String(s) => s.as_bytes().to_vec(),
-            Value::Integer(n) => n.to_string().into_bytes(),
-            Value::Number(n) => n.to_string().into_bytes(),
-            Value::Boolean(b) => b.to_string().into_bytes(),
-            _ => return Err(format!("http.request: header {name} is not a string")),
-        };
-        let name = HeaderName::from_bytes(name.trim().to_ascii_lowercase().as_bytes())
-            .map_err(|_| format!("http.request: {name} is not a header name"))?;
-        // Ours to set: the request's framing and where it goes.
-        if matches!(
-            name.as_str(),
-            "host" | "content-length" | "transfer-encoding" | "connection"
-        ) {
-            continue;
-        }
-        let value = HeaderValue::from_bytes(&value).map_err(|_| {
-            format!("http.request: header {name} has a line break or control character")
-        })?;
-        size += name.as_str().len() + value.len() + 4;
-        list.push((name, value));
-        if list.len() > MOST_HEADERS {
-            return Err(format!("http.request: more than {MOST_HEADERS} headers"));
-        }
-    }
+    let (headers, mut size) = read_headers(headers, "http.request", HTTP_OURS)?;
+    size += url.path.len() + url.host_header().len();
     let body = body
         .map(|b| Bytes::copy_from_slice(&b.as_bytes()))
         .unwrap_or_default();
@@ -235,9 +293,48 @@ fn request(options: Value, most: usize) -> Result<Request, String> {
     Ok(Request {
         method,
         url,
-        headers: list,
+        headers,
         body,
     })
+}
+
+/// Reads a script's `headers` table for `what`, leaving out `ours`. Returns
+/// them and the bytes they take.
+fn read_headers(
+    headers: Option<Table>,
+    what: &str,
+    ours: &[&str],
+) -> Result<(Vec<(HeaderName, HeaderValue)>, usize), String> {
+    let mut size = 0;
+    let mut list = Vec::new();
+    let pairs: Vec<_> = headers
+        .map(|t| t.pairs::<String, Value>().collect())
+        .unwrap_or_default();
+    for pair in pairs {
+        let (name, value) =
+            pair.map_err(|_| format!("{what}: header names and values are strings"))?;
+        let value = match value {
+            Value::String(s) => s.as_bytes().to_vec(),
+            Value::Integer(n) => n.to_string().into_bytes(),
+            Value::Number(n) => n.to_string().into_bytes(),
+            Value::Boolean(b) => b.to_string().into_bytes(),
+            _ => return Err(format!("{what}: header {name} is not a string")),
+        };
+        let name = HeaderName::from_bytes(name.trim().to_ascii_lowercase().as_bytes())
+            .map_err(|_| format!("{what}: {name} is not a header name"))?;
+        // Ours to set: the framing and where it goes.
+        if ours.contains(&name.as_str()) {
+            continue;
+        }
+        let value = HeaderValue::from_bytes(&value)
+            .map_err(|_| format!("{what}: header {name} has a line break or control character"))?;
+        size += name.as_str().len() + value.len() + 4;
+        list.push((name, value));
+        if list.len() > MOST_HEADERS {
+            return Err(format!("{what}: more than {MOST_HEADERS} headers"));
+        }
+    }
+    Ok((list, size))
 }
 
 /// Starts a request: waiting for its answer, or refused at once.
@@ -266,7 +363,7 @@ fn start(
             on.settings.per_second
         ));
     }
-    let open = Open::take(&on.open)
+    let open = Open::take(&on.open, MOST_OPEN)
         .ok_or_else(|| format!("busy: the server has {MOST_OPEN} requests open"))?;
     let runtime = on.runtime.as_ref().ok_or("the network stopped")?;
     let (tx, rx) = oneshot::channel();
@@ -311,6 +408,252 @@ impl Engine {
                 Ok(())
             },
         )?;
-        Ok(Session { queue })
+        let socks: Socks = Default::default();
+        let on = self.on.clone();
+        let resource = vm.name().to_owned();
+        let rate = on.as_ref().map_or(1, |on| on.settings.messages_per_second);
+        let bucket = Rc::new(Bucket {
+            left: Cell::new(f64::from(rate)),
+            at: Cell::new(Instant::now()),
+        });
+        let message_bytes = on.as_ref().map_or(0, |on| on.settings.message_bytes);
+        let mine = socks.clone();
+        vm.function(
+            "ws",
+            "connect",
+            move |lua, (url, a, b): (Value, Value, Value)| {
+                let (options, handlers) = match (a, b) {
+                    (Value::Table(h), Value::Nil) => (Value::Nil, h),
+                    (o @ (Value::Nil | Value::Table(_)), Value::Table(h)) => (o, h),
+                    _ => {
+                        return Err(mlua::Error::runtime(
+                            "ws.connect: give handlers: a table with open, message, close and error",
+                        ));
+                    }
+                };
+                if mine.borrow().len() >= MOST_WAITING {
+                    return Err(mlua::Error::runtime(format!(
+                        "ws.connect: {MOST_WAITING} sockets are open or waiting already"
+                    )));
+                }
+                let mut sock = Sock {
+                    handlers: Some(handlers),
+                    events: None,
+                    refused: None,
+                    out: None,
+                    shut: None,
+                };
+                let started = match &on {
+                    None => Err("network off: server.toml has no [network]".to_owned()),
+                    Some(on) => connect(on, &resource, &mine, url, options),
+                };
+                match started {
+                    Ok((events, out, shut)) => {
+                        sock.events = Some(events);
+                        sock.out = Some(out);
+                        sock.shut = Some(shut);
+                    }
+                    Err(e) => sock.refused = Some(e),
+                }
+                let sock = Rc::new(RefCell::new(sock));
+                mine.borrow_mut().push(sock.clone());
+                handle(lua, sock, bucket.clone(), rate, message_bytes)
+            },
+        )?;
+        Ok(Session {
+            queue,
+            socks,
+            turn: Cell::new(0),
+        })
     }
+}
+
+type Socks = Rc<RefCell<Vec<Rc<RefCell<Sock>>>>>;
+
+/// A socket as its script sees it.
+struct Sock {
+    /// Let go when it ends: they may hold the socket's own handle.
+    handlers: Option<Table>,
+    /// What the socket brings; none once it ended.
+    events: Option<mpsc::Receiver<Event>>,
+    /// Refused before it started: the error to give.
+    refused: Option<String>,
+    /// None once closed.
+    out: Option<mpsc::Sender<String>>,
+    shut: Option<oneshot::Sender<ws::Shut>>,
+}
+
+impl Sock {
+    fn end(&mut self) {
+        self.handlers = None;
+        self.events = None;
+        self.out = None;
+        self.shut = None;
+    }
+}
+
+/// Starts a socket: its events, its messages out and its close.
+#[allow(clippy::type_complexity)]
+fn connect(
+    on: &On,
+    resource: &str,
+    socks: &Socks,
+    url: Value,
+    options: Value,
+) -> Result<
+    (
+        mpsc::Receiver<Event>,
+        mpsc::Sender<String>,
+        oneshot::Sender<ws::Shut>,
+    ),
+    String,
+> {
+    let url = match url {
+        Value::String(s) => s.to_str().map(|s| s.to_owned()).ok(),
+        _ => None,
+    }
+    .ok_or("ws.connect: give an address")?;
+    let url = policy::url(&url, &[Scheme::Ws, Scheme::Wss])?;
+    let headers = match options {
+        Value::Nil => None,
+        Value::Table(t) => t
+            .raw_get::<Option<Table>>("headers")
+            .map_err(|_| "ws.connect: options.headers is a table")?,
+        _ => return Err("ws.connect: options is a table".into()),
+    };
+    let (headers, size) = read_headers(headers, "ws.connect", WS_OURS)?;
+    let most = on.settings.request_bytes;
+    if size + url.path.len() + url.host_header().len() > most {
+        return Err(format!(
+            "ws.connect: the handshake is larger than {most} bytes ([network] request_bytes)"
+        ));
+    }
+    let live = socks
+        .borrow()
+        .iter()
+        .filter(|s| s.borrow().events.is_some())
+        .count();
+    if live >= on.settings.sockets {
+        return Err(format!(
+            "busy: {} sockets open ([network] sockets)",
+            on.settings.sockets
+        ));
+    }
+    let open = Open::take(&on.sockets, MOST_SOCKETS)
+        .ok_or_else(|| format!("busy: the server has {MOST_SOCKETS} sockets open"))?;
+    let runtime = on.runtime.as_ref().ok_or("the network stopped")?;
+    let (events, heard) = mpsc::channel(SOCKET_EVENTS);
+    let (out, sent) = mpsc::channel(on.settings.send_queue);
+    let (shut, shut_rx) = oneshot::channel();
+    let ask = ws::Ask { url, headers };
+    let (net, limits, resource) = (
+        on.net.clone(),
+        on.settings.ws_limits(on.beat),
+        resource.to_owned(),
+    );
+    runtime.spawn(async move {
+        let _open = open;
+        ws::run(net, resource, ask, limits, events, sent, shut_rx).await;
+    });
+    Ok((heard, out, shut))
+}
+
+/// The table a script gets for a socket: `send` and `close`.
+fn handle(
+    lua: &mlua::Lua,
+    sock: Rc<RefCell<Sock>>,
+    bucket: Rc<Bucket>,
+    rate: u32,
+    message_bytes: usize,
+) -> mlua::Result<Table> {
+    let t = lua.create_table()?;
+    let mine = sock.clone();
+    t.raw_set(
+        "send",
+        lua.create_function(move |_, text: Value| {
+            let Value::String(text) = text else {
+                return Err(mlua::Error::runtime("sock.send: give a string"));
+            };
+            let no = |why: String| Ok((false, Some(why)));
+            let sock = mine.borrow();
+            let Some(out) = sock.out.as_ref() else {
+                return no("closed".into());
+            };
+            let Ok(text) = text.to_str().map(|t| t.to_owned()) else {
+                return no("the message is not UTF-8 text".into());
+            };
+            if text.len() > message_bytes {
+                return no(format!(
+                    "the message is larger than {message_bytes} bytes ([network] message_bytes)"
+                ));
+            }
+            if !bucket.take(rate) {
+                return no(format!(
+                    "rate limited: more than {rate} messages a second ([network] messages_per_second)"
+                ));
+            }
+            match out.try_send(text) {
+                Ok(()) => Ok((true, None)),
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    no("the send queue is full ([network] send_queue)".into())
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => no("closed".into()),
+            }
+        })?,
+    )?;
+    t.raw_set(
+        "close",
+        lua.create_function(move |_, (code, reason): (Option<u16>, Option<String>)| {
+            let code = code.unwrap_or(1000);
+            if code != 1000 && !(3000..=4999).contains(&code) {
+                return Err(mlua::Error::runtime(
+                    "sock.close: the code is 1000, or 3000 to 4999",
+                ));
+            }
+            let reason = reason.unwrap_or_default();
+            if reason.len() > ws::MOST_REASON {
+                return Err(mlua::Error::runtime(format!(
+                    "sock.close: the reason is longer than {} bytes",
+                    ws::MOST_REASON
+                )));
+            }
+            let mut sock = sock.borrow_mut();
+            // The close first: what is queued still goes out before it.
+            if let Some(shut) = sock.shut.take() {
+                let _ = shut.send(ws::Shut {
+                    code,
+                    reason,
+                    going_away: false,
+                });
+            }
+            sock.out = None;
+            Ok(())
+        })?,
+    )?;
+    Ok(t)
+}
+
+/// Calls the handler for `event`, if the script gave one.
+fn dispatch(vm: &Vm, sock: &Rc<RefCell<Sock>>, event: Event) -> Result<(), String> {
+    let Some(handlers) = sock.borrow().handlers.clone() else {
+        return Ok(());
+    };
+    let name = match &event {
+        Event::Open => "open",
+        Event::Message(_) => "message",
+        Event::Close(..) => "close",
+        Event::Error(_) => "error",
+        Event::Log(_) => return Ok(()),
+    };
+    vm.guarded(|| {
+        let Value::Function(f) = handlers.raw_get::<Value>(name)? else {
+            return Ok(());
+        };
+        match event {
+            Event::Message(text) => f.call::<()>(vm.lua().create_string(&text)?),
+            Event::Close(code, reason) => f.call::<()>((code, reason)),
+            Event::Error(e) => f.call::<()>(e),
+            _ => f.call::<()>(()),
+        }
+    })
 }

@@ -1,14 +1,16 @@
-//! Server scripts' connections out: `http.request` and `PerformHttpRequest`.
+//! Server scripts' connections out: `http.request`, `PerformHttpRequest` and
+//! `ws.connect`.
 //!
 //! Off unless `server.toml` has `[network]`, and then only to the hosts it
-//! frees ([`policy`]). Requests run on a thread of their own ([`Engine`]) and
-//! their answers reach the script's callback in the resources' tick
-//! ([`Session`]), as database answers do. Client scripts and pages never get
+//! frees ([`policy`]). Requests and sockets run on a thread of their own
+//! ([`Engine`]) and what they bring reaches the script's callbacks in the
+//! resources' tick ([`Session`]), as database answers do. Client scripts and pages never get
 //! any of this.
 
 pub mod http;
 pub mod policy;
 mod script;
+pub mod ws;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -19,6 +21,8 @@ pub use script::Session;
 
 /// Requests open at once on the whole server, all resources together.
 pub const MOST_OPEN: usize = 64;
+/// WebSockets open at once on the whole server, all resources together.
+pub const MOST_SOCKETS: usize = 64;
 
 /// `[network]` as written in `server.toml`.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -39,6 +43,15 @@ pub struct Settings {
     /// The longest a request may take, all of it: finding the host,
     /// connecting, every redirect and the whole reply.
     pub timeout_ms: u64,
+    /// WebSockets one resource may have open at once.
+    pub sockets: usize,
+    /// The most one WebSocket message may hold, sent or received.
+    pub message_bytes: usize,
+    /// WebSocket messages one resource may send in a second, all its
+    /// sockets together.
+    pub messages_per_second: u32,
+    /// Messages waiting to be sent on one WebSocket.
+    pub send_queue: usize,
 }
 
 impl Default for Settings {
@@ -51,6 +64,10 @@ impl Default for Settings {
             request_bytes: 1 << 20,
             response_bytes: 4 << 20,
             timeout_ms: 30_000,
+            sockets: 4,
+            message_bytes: 64 << 10,
+            messages_per_second: 50,
+            send_queue: 64,
         }
     }
 }
@@ -70,6 +87,15 @@ impl Settings {
         range("request_bytes", self.request_bytes as u64, 1024, 64 << 20)?;
         range("response_bytes", self.response_bytes as u64, 1024, 64 << 20)?;
         range("timeout_ms", self.timeout_ms, 1000, 300_000)?;
+        range("sockets", self.sockets as u64, 1, 16)?;
+        range("message_bytes", self.message_bytes as u64, 1024, 16 << 20)?;
+        range(
+            "messages_per_second",
+            self.messages_per_second.into(),
+            1,
+            1000,
+        )?;
+        range("send_queue", self.send_queue as u64, 1, 1024)?;
         policy::Policy::new(&self.allow, &self.resources)
     }
 
@@ -77,6 +103,14 @@ impl Settings {
         http::Limits {
             response_bytes: self.response_bytes,
             timeout: Duration::from_millis(self.timeout_ms),
+        }
+    }
+
+    fn ws_limits(&self, beat: ws::Beat) -> ws::Limits {
+        ws::Limits {
+            message_bytes: self.message_bytes,
+            timeout: Duration::from_millis(self.timeout_ms),
+            beat,
         }
     }
 }
@@ -92,6 +126,9 @@ struct On {
     settings: Settings,
     /// Requests open on the whole server.
     open: Arc<AtomicUsize>,
+    /// WebSockets open on the whole server.
+    sockets: Arc<AtomicUsize>,
+    beat: ws::Beat,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -120,6 +157,10 @@ impl Engine {
     }
 
     fn with(settings: Settings, net: http::Net) -> Result<Engine, String> {
+        Self::with_beat(settings, net, ws::Beat::default())
+    }
+
+    fn with_beat(settings: Settings, net: http::Net, beat: ws::Beat) -> Result<Engine, String> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .thread_name("sixm-network")
@@ -131,6 +172,8 @@ impl Engine {
                 net: Arc::new(net),
                 settings,
                 open: Default::default(),
+                sockets: Default::default(),
+                beat,
                 runtime: Some(runtime),
             })),
         })
@@ -139,3 +182,5 @@ impl Engine {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod ws_tests;

@@ -33,6 +33,11 @@ hyper = { version = "1.13", default-features = false, features = ["client", "htt
 hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.5"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+# Their WebSockets (`ws.connect`), over the same checked connection and TLS.
+# `__rustls-tls` is the crate's own name for rustls without picked
+# authorities or a crypto provider: we give it ours. Pinned, as that name is
+# internal to the crate and may change in any release.
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake", "__rustls-tls"] }
 # The server's radio station (`station`): MP3 decoding, pure Rust (a port of
 # minimp3, MIT or Apache-2.0, no dependencies), and Opus as player voice has it.
 nanomp3-core = { version = "=0.2.0", default-features = false }

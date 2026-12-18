@@ -320,8 +320,9 @@ Optional [database] settings and limits: [database guide](../modding/database.md
 ## Web requests from scripts ([network])
 
 Without `[network]`, your server's scripts reach nothing on the network:
-`http.request` and `PerformHttpRequest` fail with status 0. With it, they
-reach only the hosts you list. Scripts in a player's game and resource pages
+`http.request` and `PerformHttpRequest` fail with status 0, and `ws.connect`
+with an error. With it, they reach only the hosts you list, for web requests
+and WebSockets alike. Scripts in a player's game and resource pages
 never get any network.
 
 ```toml
@@ -385,14 +386,22 @@ bridge = ["127.0.0.1:3002"]         # only bridge
 
 Redirects are followed (at most 5), and each one is checked like the first
 request. A redirect to another host drops the `Authorization` and `Cookie`
-headers.
+headers. A WebSocket never follows a redirect: it fails instead.
+
+**WebSockets** (`ws.connect`) take only text messages. A binary message
+closes the socket (code 1003), and so does one larger than `message_bytes`
+(1009). The server pings a socket after 20 seconds of quiet and gives it up
+after 60 seconds without any answer. A script that is slow to read doesn't
+lose messages: the server stops reading from that socket until the script
+catches up. Stopping or restarting a resource closes its sockets.
 
 The server window says once when a resource first connects to a host, and
 once when a host is refused for a resource, with the reason. Once means once
 while the server runs: restarting the resource doesn't say it again.
 
 Limits, each for one resource unless it says otherwise. A request over one
-fails with status 0. The whole server has at most 64 requests open at once.
+fails with status 0, a socket with an error. The whole server has at most 64
+requests and 64 WebSockets open at once.
 
 | Key | Type | Default | Allowed values and effect | Example value |
 | --- | --- | --- | --- | --- |
@@ -402,7 +411,11 @@ fails with status 0. The whole server has at most 64 requests open at once.
 | `network.per_second` | number | 10 | 1 to 1000. Requests one resource may start in a second. | `5` |
 | `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. | `65536` |
 | `network.response_bytes` | number | 4194304 (4 MiB) | 1024 to 67108864. The most of a reply's body taken; a larger one fails. | `1048576` |
-| `network.timeout_ms` | number | 30000 | 1000 to 300000. The longest one request may take, all of it: finding the host, connecting, redirects and the reply. | `10000` |
+| `network.timeout_ms` | number | 30000 | 1000 to 300000. The longest one request may take, all of it: finding the host, connecting, redirects and the reply. For a WebSocket, the longest opening it may take. | `10000` |
+| `network.sockets` | number | 4 | 1 to 16. WebSockets one resource may have open at once. | `2` |
+| `network.message_bytes` | number | 65536 (64 KiB) | 1024 to 16777216. The most one WebSocket message may hold, sent or received. A larger one to send is refused; a larger one received closes the socket. | `1048576` |
+| `network.messages_per_second` | number | 50 | 1 to 1000. WebSocket messages one resource may send in a second, all its sockets together. | `20` |
+| `network.send_queue` | number | 64 | 1 to 1024. Messages waiting to go out on one WebSocket. When it is full, `send` returns `false`. | `256` |
 
 The settings are read at start: change them, then restart.
 
