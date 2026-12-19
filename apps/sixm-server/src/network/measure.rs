@@ -1161,12 +1161,11 @@ fn the_budget_holds_more_than_the_allocator_sees() {
         return;
     }
     let exe = std::env::current_exe().unwrap();
-    // As many at once as this machine has processors, so that none waits
-    // long for one: a script that is slow to load is stopped, and what a
-    // child measures is not what its neighbours do.
-    let at_once = std::thread::available_parallelism().map_or(2, |n| n.get());
+    // Two children at a time: each floods the machine in bursts, and the
+    // rest of the tests run beside this one. One per processor starved them
+    // under Wine; two keep the time near half a minute.
     let mut runs = Vec::new();
-    for names in NAMES.chunks(at_once) {
+    for names in NAMES.chunks(2) {
         let started: Vec<_> = names
             .iter()
             .map(|(name, _)| {
