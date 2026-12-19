@@ -36,6 +36,7 @@
 
 pub mod content;
 pub mod fivem;
+pub mod model_picture;
 pub mod nui;
 
 use std::cell::{Cell, RefCell};

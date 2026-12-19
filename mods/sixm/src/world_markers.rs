@@ -28,6 +28,9 @@ const KEEP_WITHIN: f32 = 90.0;
 /// The game's own markers alive at once, and requests per frame.
 const LIVE_AT_MOST: usize = 16;
 const MAKE_PER_FRAME: usize = 4;
+/// Frames a changed marker may stand at its old values before it is
+/// replaced ahead of new markers: a pending replacement is always served.
+const STALE_AFTER: u32 = 8;
 /// A marker nearer than the farthest one alive by this many metres takes its
 /// place when all are in use.
 const SWAP_GAIN: f32 = 5.0;
@@ -347,14 +350,23 @@ struct Live {
     id: Id,
     spec: Spec,
     handle: i32,
+    /// Frames this marker has stood with values its resource has since
+    /// changed, waiting for its replacement to be made.
+    waited: u32,
+    /// How many times it was replaced: among those waiting as long, the
+    /// least served goes first, so markers that change every frame take turns.
+    served: u32,
 }
 
 /// The game's markers made for [`Wanted`].
 #[derive(Default)]
 pub(crate) struct Markers {
     live: Vec<Live>,
-    /// Markers wanted and not alive, nearest first: the frame's scratch.
-    near: Vec<(f32, usize, usize)>,
+    /// Markers wanted and not alive as wanted, the frame's scratch:
+    /// (class: 0 a replacement waiting `STALE_AFTER` frames, 1 a new
+    /// marker, 2 another replacement; markers its resource holds (new ones
+    /// only), frames waited, times served, distance², index in `wanted.all()`).
+    near: Vec<(u8, usize, u32, u32, f32, usize)>,
     /// Backoff by resource, id and unchanged spec; bounded by Wanted.
     retry: Vec<(String, Id, Spec, u32)>,
     refused: u32,
@@ -389,12 +401,16 @@ impl Markers {
             return;
         }
         let keep2 = KEEP_WITHIN * KEEP_WITHIN;
-        self.live.retain(|l| {
-            let kept = !hidden
-                && wanted.find(&l.owner, &l.id) == Some(&l.spec)
-                && player.is_none_or(|p| d2(p, l.spec.at) <= keep2);
+        // A marker whose values changed stands where it was until its
+        // replacement is made: taking it down first would leave a gap each
+        // time the frame's makes are all taken.
+        self.live.retain_mut(|l| {
+            let now = wanted.find(&l.owner, &l.id);
+            let kept = !hidden && now.is_some() && player.is_none_or(|p| d2(p, l.spec.at) <= keep2);
             if !kept {
                 engine.remove(l.handle);
+            } else if now != Some(&l.spec) {
+                l.waited = l.waited.saturating_add(1);
             }
             kept
         });
@@ -405,23 +421,71 @@ impl Markers {
         self.near.clear();
         for (o, (owner, id, spec)) in wanted.all().enumerate() {
             let d = d2(player, spec.at);
-            if d <= show2 && !self.live.iter().any(|l| l.owner == owner && l.id == *id)
-                && !self.retry.iter().any(|(o, i, ..)| o == owner && i == id)
+            let live = self.live.iter().position(|l| l.owner == owner && l.id == *id);
+            if live.is_some_and(|i| self.live[i].spec == *spec)
+                || self.retry.iter().any(|(o, i, ..)| o == owner && i == id)
             {
-                let held = self.live.iter().filter(|l| l.owner == owner).count();
-                self.near.push((d, o, held));
+                continue;
+            }
+            if d <= show2 || live.is_some() {
+                let (class, held, waited, served) = match live {
+                    // A replacement's turn goes by its wait alone, whatever
+                    // its resource holds: no pack can keep another's stale.
+                    Some(i) => {
+                        let l = &self.live[i];
+                        (if l.waited >= STALE_AFTER { 0 } else { 2 }, 0, l.waited, l.served)
+                    }
+                    None => (1, self.live.iter().filter(|l| l.owner == owner).count(), 0, 0),
+                };
+                self.near.push((class, held, waited, served, d, o));
             }
         }
-        self.near.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.total_cmp(&b.0)));
+        // Replacements waiting long first, then new markers (nothing shows
+        // for them yet), fewest held first, then other replacements; among
+        // replacements the longest waiting and least served first; nearest
+        // breaks ties.
+        self.near.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(b.2.cmp(&a.2))
+                .then(a.3.cmp(&b.3))
+                .then(a.4.total_cmp(&b.4))
+        });
         let mut made = 0;
         for k in 0..self.near.len() {
             if made == MAKE_PER_FRAME {
                 break;
             }
-            let (d, o, _) = self.near[k];
+            let (class, _, _, _, d, o) = self.near[k];
+            let replacing = class != 1;
             let Some((owner, id, spec)) = wanted.all().nth(o) else {
                 break;
             };
+            if replacing {
+                // Looked up now: a marker made or taken down above moves others.
+                let Some(i) = self.live.iter().position(|l| l.owner == owner && l.id == *id) else {
+                    continue;
+                };
+                // Made first, then the old one taken down: never a gap.
+                made += 1;
+                match engine.make(spec) {
+                    Some(handle) => {
+                        let l = &mut self.live[i];
+                        engine.remove(l.handle);
+                        l.spec = *spec;
+                        l.handle = handle;
+                        l.waited = 0;
+                        l.served = l.served.saturating_add(1);
+                    }
+                    None => {
+                        // The old one still stands: kept, and the change is
+                        // tried again after the usual wait, in the same budget.
+                        self.refused = self.refused.saturating_add(1);
+                        self.retry.push((owner.to_owned(), id.clone(), *spec, REFUSED_WAIT));
+                    }
+                }
+                continue;
+            }
             if self.live.len() >= LIVE_AT_MOST {
                 let held = self.live.iter().filter(|l| l.owner == owner).count();
                 // Prefer a share for a new/underserved resource, without
@@ -453,6 +517,8 @@ impl Markers {
                         id: id.clone(),
                         spec: *spec,
                         handle,
+                        waited: 0,
+                        served: 0,
                     });
                 }
                 None => {
@@ -792,6 +858,131 @@ pub(crate) mod tests {
             m.tick(&w, HERE, false, &mut g);
         }
         assert_eq!((g.made, g.removed.len(), m.alive()), (200, 199, 1));
+    }
+
+    /// Packs of unequal size all moving every frame, with new markers
+    /// asked for as well: every changed marker is brought up to date within
+    /// a bounded wait, whatever its resource holds.
+    #[test]
+    fn unequal_packs_all_get_their_replacements() {
+        let (mut w, mut m, mut g) = (Wanted::default(), Markers::default(), Game::default());
+        let packs = [("a", 2), ("b", 2), ("c", 8)];
+        let set = |w: &mut Wanted, f: u32| {
+            for (r, (owner, n)) in packs.iter().enumerate() {
+                for i in 0..*n {
+                    w.set(owner, IdRef::Num(i), spec(r as f32 * 20.0 + i as f32 + f as f32 * 0.01)).unwrap();
+                }
+            }
+        };
+        set(&mut w, 0);
+        for _ in 0..4 {
+            m.tick(&w, HERE, false, &mut g);
+        }
+        assert_eq!(m.alive(), 12);
+        let mut last = std::collections::BTreeMap::<(String, String), u32>::new();
+        let mut worst = 0;
+        for f in 1..=60u32 {
+            set(&mut w, f);
+            // A small pack keeps asking for new markers too.
+            if f % 3 == 0 && f < 30 {
+                w.set("a", IdRef::Num(100 + f as i64), spec(5.0)).unwrap();
+            }
+            let before: Vec<_> = m.live.iter().map(|l| (l.owner.clone(), format!("{:?}", l.id), l.handle)).collect();
+            m.tick(&w, HERE, false, &mut g);
+            for l in &m.live {
+                let key = (l.owner.clone(), format!("{:?}", l.id));
+                if !before.iter().any(|(o, i, h)| *o == key.0 && *i == key.1 && *h == l.handle) {
+                    last.insert(key.clone(), f);
+                }
+                // Only the moving ones (the new ones don't change).
+                if matches!(l.id, Id::Num(i) if i < 100) {
+                    worst = worst.max(f - last.get(&key).copied().unwrap_or(0));
+                }
+            }
+        }
+        assert!(worst <= STALE_AFTER + 4, "every replacement is served within a bounded wait: {worst}");
+        for i in 0..8 {
+            assert!(last.contains_key(&("c".to_owned(), format!("{:?}", Id::Num(i)))), "c {i} was updated: {last:?}");
+        }
+    }
+
+    /// The game refusing a changed marker's replacement (no room for one
+    /// more, for a while) leaves the old one standing; it is replaced once
+    /// the game makes room again.
+    #[test]
+    fn a_refused_replacement_leaves_the_old_marker_up() {
+        let (mut w, mut m, mut g) = (Wanted::default(), Markers::default(), Game::default());
+        w.set("a", name("door"), spec(1.0)).unwrap();
+        m.tick(&w, HERE, false, &mut g);
+        let first = m.live[0].handle;
+        w.set("a", name("door"), spec(2.0)).unwrap();
+        g.refuse = true;
+        for _ in 0..REFUSED_WAIT * 2 {
+            m.tick(&w, HERE, false, &mut g);
+            assert_eq!((m.alive(), m.live[0].handle), (1, first), "the old one stands");
+        }
+        assert!(g.removed.is_empty());
+        assert!(m.refused >= 2, "tried again: {}", m.refused);
+        g.refuse = false;
+        for _ in 0..=REFUSED_WAIT {
+            m.tick(&w, HERE, false, &mut g);
+        }
+        assert_eq!((m.alive(), m.live[0].spec), (1, spec(2.0)));
+        assert_eq!(g.removed, [first], "taken down once replaced");
+    }
+
+    /// Three resources move two markers each every frame: more changes than
+    /// the game makes a frame. None ever goes missing (a changed one stands
+    /// where it was until its replacement is made), each is brought up to
+    /// date in turn, an invalid update changes nothing, and stopping one
+    /// resource takes only its markers down.
+    #[test]
+    fn markers_moving_in_three_resources_never_go_missing() {
+        let (mut w, mut m, mut g) = (Wanted::default(), Markers::default(), Game::default());
+        let owners = ["a", "b", "c"];
+        let set = |w: &mut Wanted, f: u32| {
+            for (r, owner) in owners.iter().enumerate() {
+                for i in 0..2 {
+                    w.set(owner, IdRef::Num(i), spec(r as f32 * 10.0 + i as f32 + f as f32 * 0.01)).unwrap();
+                }
+            }
+        };
+        set(&mut w, 0);
+        m.tick(&w, HERE, false, &mut g);
+        m.tick(&w, HERE, false, &mut g);
+        assert_eq!(m.alive(), 6);
+        let mut updated = std::collections::BTreeMap::<(String, String), u32>::new();
+        for f in 1..=30 {
+            set(&mut w, f);
+            let made = g.made;
+            let before: Vec<_> = m.live.iter().map(|l| (l.owner.clone(), l.id.clone(), l.handle)).collect();
+            m.tick(&w, HERE, false, &mut g);
+            assert_eq!(m.alive(), 6, "frame {f}: none missing");
+            assert!(g.made - made <= MAKE_PER_FRAME as u32, "frame {f}: within the game's makes");
+            for l in &m.live {
+                if !before.iter().any(|(o, i, h)| *o == l.owner && *i == l.id && *h == l.handle) {
+                    *updated.entry((l.owner.clone(), format!("{:?}", l.id))).or_default() += 1;
+                }
+            }
+        }
+        assert_eq!(updated.len(), 6, "each brought up to date: {updated:?}");
+        let (low, high) = (updated.values().min().unwrap(), updated.values().max().unwrap());
+        assert!(high - low <= 2, "in turn: {updated:?}");
+        assert_eq!(g.removed.len() as u32 + 6, g.made, "every old one taken down, none leaked");
+
+        // An invalid update is refused before it is kept: the marker stays
+        // as it was, and stands.
+        let was = *w.find("a", &Id::Num(0)).unwrap();
+        assert!(Spec::new([0.0, 0.0, 1e9], Shape::Cylinder, Colour::Red, 1.0).is_err());
+        m.tick(&w, HERE, false, &mut g);
+        assert_eq!(w.find("a", &Id::Num(0)), Some(&was));
+        assert_eq!(m.alive(), 6);
+
+        // One resource stops: its two go, the others stand.
+        w.release("b");
+        m.tick(&w, HERE, false, &mut g);
+        assert_eq!(m.alive(), 4);
+        assert!(m.live.iter().all(|l| l.owner != "b"));
     }
 
     #[test]

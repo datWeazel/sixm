@@ -330,6 +330,13 @@ fn shows(stage: Stage, carried: bool, stood: bool) -> bool {
     stage == Stage::Settling && (carried || stood)
 }
 
+/// While a move holds us and others are shown us where we left, standing
+/// still ([`public_state`]: every stage before the last): when it began, and
+/// our ped it holds.
+pub(crate) fn departure() -> Option<(Instant, Guid)> {
+    (*held()).filter(|h| !matches!(h.stage, Stage::Settling | Stage::Returning)).map(|h| (h.started, h.me))
+}
+
 pub fn busy() -> bool {
     held().is_some() || EXIT.lock().unwrap_or_else(PoisonError::into_inner).is_some()
 }

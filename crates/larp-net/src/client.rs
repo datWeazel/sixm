@@ -587,6 +587,11 @@ pub static OFFER_STATION_AUDIO: std::sync::atomic::AtomicBool = std::sync::atomi
 /// then offers them none to download.
 pub static OFFER_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+/// Whether the next connection offers gestures ([`crate::world::GESTURES`] and
+/// [`crate::world::GESTURE_READY`]). A client that can't play them clears it, so
+/// other players' invites to it are not left waiting.
+pub static OFFER_GESTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 impl Client {
     /// Starts connecting to `addr` as `name` with `identity`; returns at
     /// once (see [`Client::view`] and [`Client::events`]).
@@ -616,6 +621,11 @@ impl Client {
         Self::connect_listed_with(addr, name, identity, fingerprint, build, share, Some(crate::streams::Downloads::new(cache)), crate::world::GRAPPLE | crate::world::KEYED_MODELS)
     }
 
+    /// M15b75: as [`Client::connect_build`], and takes the server's sounds (no textures), at most `most` bytes, kept in `cache`.
+    pub fn connect_sounds(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, cache: std::path::PathBuf, most: u64) -> Result<Client, Error> {
+        Self::connect_listed_with(addr, name, identity, fingerprint, build, false, Some(crate::streams::Downloads::sounds(cache, most)), crate::world::GRAPPLE | crate::world::KEYED_MODELS)
+    }
+
     /// As [`Client::connect_streaming`], for the game that captures and plays
     /// the held player's pose. Other callers, including the bridge, leave it off.
     pub fn connect_game(addr: &str, name: &str, identity: Identity, fingerprint: Option<&str>, build: Option<u32>, share: bool, cache: std::path::PathBuf) -> Result<Client, Error> {
@@ -642,6 +652,12 @@ impl Client {
                 0
             } else {
                 crate::world::STREAM_SOUNDS
+            };
+        let withheld = withheld
+            | if OFFER_GESTURES.load(std::sync::atomic::Ordering::Relaxed) {
+                0
+            } else {
+                crate::world::GESTURES | crate::world::GESTURE_READY
             };
         Self::connect_by(
             addr,

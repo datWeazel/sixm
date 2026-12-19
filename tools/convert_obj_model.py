@@ -177,8 +177,6 @@ def build(pos, nrm, tris, up="y", scale=1.0, keep_origin=False, flip=False):
     """Corners [x, y, z, nx, ny, nz] and faces, in the game's axes and metres."""
     pos = [to_game(p, up, scale) for p in pos]
     nrm = [to_game(n, up, 1.0) for n in nrm]
-    if flip:
-        tris = [(t[0], t[2], t[1]) for t in tris]
     if not keep_origin:
         used = sorted({c[0] for t in tris for c in t})
         lo = [min(pos[i][a] for i in used) for a in range(3)]
@@ -190,6 +188,9 @@ def build(pos, nrm, tris, up="y", scale=1.0, keep_origin=False, flip=False):
     for t in tris:
         a, b, c = (pos[k[0]] for k in t)
         n = cross(sub(b, a), sub(c, a))
+        # Compute outward normals from the OBJ order, not the game's front face.
+        if flip:
+            n = tuple(-v for v in n)
         if unit(n) is None:
             continue  # no area
         faces.append((t, n))
@@ -214,7 +215,7 @@ def build(pos, nrm, tris, up="y", scale=1.0, keep_origin=False, flip=False):
                 seen[c] = len(corners)
                 corners.append(c)
             tri.append(seen[c])
-        out.append(tri)
+        out.append(tri if flip else [tri[0], tri[2], tri[1]])
     return corners, out
 
 
@@ -371,7 +372,7 @@ def main(argv=None):
     ap.add_argument("--scale", type=float, default=1.0, help="multiply positions (e.g. 0.01 for centimetres)")
     ap.add_argument("--up", choices=("y", "z"), default="y", help="the file's up axis (OBJ is usually y)")
     ap.add_argument("--keep-origin", action="store_true", help="keep the file's origin (default: bottom centre)")
-    ap.add_argument("--flip", action="store_true", help="reverse every face (if it shows inside out)")
+    ap.add_argument("--flip", action="store_true", help="keep the OBJ face order instead of reversing it (for already-clockwise files)")
     ap.add_argument("--place", help="X,Y,Z: also write a map file placing it there")
     ap.add_argument("--heading", type=float, default=0.0, help="degrees, with --place")
     ap.add_argument("--distance", type=float, default=150.0, help="with --place: metres it shows from (1-1000)")

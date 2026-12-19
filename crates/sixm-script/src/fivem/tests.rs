@@ -115,9 +115,16 @@ fn vm_with(name: &str, server: bool, info: &Info, calls: Option<&crate::Calls>, 
     (vm, said)
 }
 
+/// The frames [`run_for`] runs at the least.
+const FEWEST_FRAMES: u32 = 3;
+
+/// Frames for `ms` of wall time, and never fewer than [`FEWEST_FRAMES`]: a
+/// busy machine can let a few milliseconds pass in one frame, and a test
+/// that waits for "the next frame" must see it.
 fn run_for(vm: &Vm, ms: u64) -> Vec<String> {
-    let (start, mut errors) = (Instant::now(), Vec::new());
-    while start.elapsed() < Duration::from_millis(ms) {
+    let (start, mut errors, mut frames) = (Instant::now(), Vec::new(), 0);
+    while frames < FEWEST_FRAMES || start.elapsed() < Duration::from_millis(ms) {
+        frames += 1;
         errors.extend(vm.fire("tick", &[]));
         errors.extend(vm.tick());
         std::thread::sleep(Duration::from_millis(1));
@@ -248,6 +255,37 @@ fn data_vm(server: bool) -> (Vm, Said) {
         .unwrap();
         vm.load("data", PLAYER_DATA).unwrap();
     })
+}
+
+/// A player's hit is `weaponDamageEvent` for FiveM's server scripts, and
+/// CancelEvent in a handler stops it, as sixm's `impact` veto. Pushes are
+/// not weapon damage; nothing listens until a handler is added.
+#[test]
+fn weapon_damage_is_heard_and_can_be_cancelled() {
+    let (vm, _) = vm(true, &Info::default());
+    assert!(!vm.handles("impact"), "no handler, nothing to ask");
+    vm.load_fivem(
+        "s.lua",
+        r#"
+        heard = {}
+        AddEventHandler('weaponDamageEvent', function(sender, data)
+            table.insert(heard, { sender, source, data.weaponType, data.weaponDamage, data.hitGlobalId, data.hitPlayer or false, data.hitComponent, data.localPosX })
+            if data.weaponDamage > 50 then CancelEvent() end
+        end)
+        "#,
+    )
+    .unwrap();
+    assert!(vm.handles("impact"));
+    let hit = |target: Json, damage: i32| {
+        json!({"target": target, "kind": "bullet", "damage": damage, "weapon": 0x1b06d571, "bone": 31086, "at": [1.0, 2.0, 3.0]})
+    };
+    assert!(vm.ask("impact", &[json!(4), hit(json!({"player": 7}), 20)]).0, "a light hit goes on");
+    assert!(!vm.ask("impact", &[json!(4), hit(json!({"object": 900}), 80)]).0, "cancelled");
+    assert!(vm.ask("impact", &[json!(4), hit(json!({"player": 7}), 0)]).0, "a push is not weapon damage");
+    assert_eq!(
+        vm.eval("return heard").unwrap(),
+        json!([[4, 4, 0x1b06d571, 20, 0, 7, 31086, 1], [4, 4, 0x1b06d571, 80, 900, false, 31086, 1]])
+    );
 }
 
 /// A player's state bag is their player data: replicated sets go out, the
@@ -428,6 +466,8 @@ fn buckets_commands_and_deaths_on_the_server() {
         SetRoutingBucketPopulationEnabled(7, false)
         SetGameType("race")
         SetMapName("city")
+        SetConvarServerInfo("tags", "rp")
+        later = { #GetPlayerTokens(3), GetGameBuildNumber() }
         got = { GetPlayerRoutingBucket(3), GetPlayerRoutingBucket(9), GetEntityRoutingBucket(GetPlayerPed(3)), GetNumPlayerTokens(3),
             GetPlayerToken(3, 0) == nil, GetPlayerGuid(3), GetSelectedPedWeapon(GetPlayerPed(3)), GetSelectedPedWeapon(0),
             GetRegisteredCommands()[1].name }
@@ -437,6 +477,7 @@ fn buckets_commands_and_deaths_on_the_server() {
     )
     .unwrap();
     assert_eq!(vm.eval("return got").unwrap(), json!([4, 0, 4, 0, true, "ab", 908866430, 0, "car"]));
+    assert_eq!(vm.eval("return later").unwrap(), json!([0, 0]), "no tokens, no GTA V build");
     assert_eq!(vm.eval("return refused").unwrap(), json!([false, false, false, false, false]), "a bucket that is no whole number moves nobody");
     assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 5, "killer": 4})]).is_empty());
     assert!(vm.fire("player_died", &[json!({"id": 3, "name": "p"}), json!({"weapon": 0})]).is_empty());
@@ -1487,16 +1528,36 @@ const GAME_MOCKS: &str = r#"
 local function log(name) return function(...) __log(name, ...) end end
 teleport = { to = log("teleport.to"), busy = function() return false end }
 seat = { put = log("seat.put"), leave = log("seat.leave") }
-map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = log("map.waypoint") }
+marker = {
+    set = function(id, spot)
+        if spot.x > 1e5 then error("marker.set: x is past 100000") end
+        __log("marker.set", id, spot.x, spot.kind, spot.colour, spot.scale, spot.alpha) return true
+    end,
+    clear = log("marker.clear"),
+}
+map = { load = log("map.load"), unload = log("map.unload"), loaded = function(n) return n == "shown" end, waypoint = function(...) __log("map.waypoint", ...) if wp_ok == false then return false end wp_token = (wp_token or 0) + 1 return true, wp_token end,
+    waypoint_release = function(...) __log("map.waypoint_release", ...) return true end,
+    route = function(...) __log("map.route", ...) if wp_ok == false then return false end wp_token = (wp_token or 0) + 1 return true, wp_token end }
 waypoint = function() if wp then return 10, 20, 30 end return nil end
-weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
+weapon = { current = function() return held or "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
-car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end,
+    door = function(...) __log("car.door", ...) return true end, doors = function(id) return if id == nil then open_doors or {} else { "boot" } end,
+    lights = function(...)
+        if select('#', ...) == 0 then return lights_now end
+        __log("car.lights", ...)
+        if lights_ok == false then return false end
+        held_lights = table.clone((...))
+        return true
+    end,
+    lights_held = function() return table.clone(held_lights or {}) end }
 anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
     stop = log("anim.stop"), playing = function() return true end,
     is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
 screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
+    effect = function(...) __log("screen.effect", ...) return effects_ok ~= false end, effect_stop = log("screen.effect_stop"),
+    filter = function(...) __log("screen.filter", ...) return filter_ok ~= false end,
     faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
 wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
 ped = { set = log("ped.set"), face = log("ped.face") }
@@ -1506,9 +1567,13 @@ __fivem.game = {
     PlayerPedId = function() return 11 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
     GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
+    IsPedInAnyVehicle = function(p) return p == 11 and in_car ~= nil end,
+    DoesEntityExist = function(e) return e == 11 or e == 22 end,
     GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
+    AddBlipForCoord = function() blips = (blips or 40) + 1 return blips end,
+    SetBlipSprite = function() end, SetBlipScale = function() end, SetBlipColour = function() end,
 }
 "#;
 
@@ -1528,6 +1593,26 @@ fn game_vm() -> (Vm, Said) {
 /// Only the calls the mocks wrote down, in order.
 fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
     said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// FiveM's other ways to ask whether a ped sits in a car read the game's
+/// own vehicle of that ped.
+#[test]
+fn sitting_in_a_car_is_asked_as_fivem_scripts_do() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local function ask() return { IsPedOnFoot(me), IsPedSittingInAnyVehicle(me), IsPedSittingInVehicle(me, 22), IsPedInVehicle(me, 22, false), IsPedSittingInVehicle(me, 33), IsPedOnFoot(99) } end
+        on_foot = ask()
+        in_car = 22
+        seated = ask()
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return on_foot").unwrap(), json!([true, false, false, false, false, false]));
+    assert_eq!(vm.eval("return seated").unwrap(), json!([false, true, true, true, false, false]));
 }
 
 /// FiveM's engine, repair and body health go through sixm's car functions,
@@ -1595,6 +1680,115 @@ fn ped_holds_go_through_sixms_ped_functions() {
             ("ped.set".into(), vec![json!({"invincible": false})]),
             ("ped.face".into(), vec![json!(90.5)]),
         ]
+    );
+}
+
+/// FiveM's door numbers reach `car.door` as sixm's names, for the car the
+/// player is in or a shared car by its network ID; another car is left.
+#[test]
+fn doors_go_through_sixms_car_door() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, open_doors = 33, { "front_right", "hood" }
+        SetVehicleDoorOpen(33, 1, false, false)
+        SetVehicleDoorShut(33, 2, false)
+        SetVehicleDoorOpen(22, 5, false, false)
+        SetVehicleDoorOpen(44, 0)
+        SetVehicleDoorOpen(33, 9)
+        got = { GetVehicleDoorAngleRatio(33, 1), GetVehicleDoorAngleRatio(33, 0), GetVehicleDoorAngleRatio(22, 5), GetVehicleDoorAngleRatio(44, 4) }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([1, 0, 1, 0]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.door".into(), vec![Json::Null, json!("front_right"), json!(true)]),
+            ("car.door".into(), vec![Json::Null, json!("rear_left"), json!(false)]),
+            ("car.door".into(), vec![json!(900), json!("boot"), json!(true)]),
+        ]
+    );
+}
+
+/// FiveM's light calls, one part at a time, reach `car.lights` with every
+/// part set so far, for the car the player drives; reads come from it.
+#[test]
+fn lights_go_through_sixms_car_lights() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, driver = 22, true
+        SetVehicleIndicatorLights(22, 1, true)
+        SetVehicleIndicatorLights(22, 0, true)
+        SetVehicleSiren(22, true)
+        SetVehicleLights(22, 2)
+        SetVehicleIndicatorLights(22, 1, false)
+        SetVehicleFullbeam(33, true)
+        lights_now = { headlights = true, high_beams = false, siren = 2 }
+        got = { IsVehicleSirenOn(22), { GetVehicleLightsState(22) }, IsVehicleSirenOn(33) }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([true, [true, true, false], false]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.lights".into(), vec![json!({"indicators": "left"})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard"})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard", "siren": 1})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard", "siren": 1, "headlights": true})]),
+            ("car.lights".into(), vec![json!({"indicators": "right", "siren": 1, "headlights": true})]),
+        ]
+    );
+
+    // A refused call keeps nothing: the next one sends what is held.
+    said.borrow_mut().clear();
+    vm.load("t", "lights_ok = false SetVehicleSiren(22, false) SetVehicleIndicatorLights(22, 1, true) lights_ok = true SetVehicleFullbeam(22, true)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.lights".into(), vec![json!({"indicators": "right", "siren": 0, "headlights": true})]),
+            ("car.lights".into(), vec![json!({"indicators": "hazard", "siren": 1, "headlights": true})]),
+            ("car.lights".into(), vec![json!({"indicators": "right", "siren": 1, "headlights": true, "high_beams": true})]),
+        ]
+    );
+    // The script lets its lights go with sixm's own call, still driving:
+    // the next FiveM call brings nothing back.
+    said.borrow_mut().clear();
+    vm.load("t", "car.lights({}) SetVehicleIndicatorLights(22, 1, true)").unwrap();
+    assert_eq!(logged(&said), vec![("car.lights".into(), vec![json!({})]), ("car.lights".into(), vec![json!({"indicators": "left"})])]);
+    // The host's hold ends (the seat left, or a new driver): the same.
+    said.borrow_mut().clear();
+    vm.load("t", "held_lights = nil SetVehicleSiren(22, true)").unwrap();
+    assert_eq!(logged(&said), vec![("car.lights".into(), vec![json!({"siren": 1})])]);
+    // The reads are the driver's.
+    vm.load("t", "driver = false").unwrap();
+    assert_eq!(vm.eval("return { IsVehicleSirenOn(22), GetVehicleLightsState(22) }").unwrap(), json!([false, false, false, false]));
+}
+
+/// The player's own death raises baseevents' client events, as FiveM's
+/// deathevents does: killed by a player, or died with no one to blame.
+#[test]
+fn own_deaths_raise_baseevents_on_the_client() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        seen = {}
+        AddEventHandler("baseevents:onPlayerKilled", function(killer, data) table.insert(seen, { "killed", killer, data.weaponhash }) end)
+        AddEventHandler("baseevents:onPlayerDied", function(kind, at) table.insert(seen, { "died", kind, at }) end)
+        "#,
+    )
+    .unwrap();
+    assert!(vm.fire("own_died", &[json!({"killer": 4, "weapon": 0x1b06d571, "x": 1, "y": 2, "z": 3})]).is_empty());
+    assert!(vm.fire("own_died", &[json!({"weapon": 0, "x": 5.5, "y": 6, "z": 7})]).is_empty());
+    assert!(vm.fire("own_died", &[json!({"weapon": 0})]).is_empty());
+    assert_eq!(
+        vm.eval("return seen").unwrap(),
+        json!([["killed", 4, 0x1b06d571], ["died", -1, [5.5, 6, 7]], ["died", -1, [0, 0, 0]]])
     );
 }
 
@@ -1669,6 +1863,171 @@ fn game_calls_go_through_sixms_own_functions() {
         vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m) HasModelLoaded(m)"].into_iter()),
         ["CreateVehicle", "HasModelLoaded", "IsModelValid"]
     );
+}
+
+/// FiveM's screen effects and colour filter go through `screen.effect` and
+/// `screen.filter`: a timed effect stops by itself unless started again,
+/// and the strength set after a filter applies to it.
+#[test]
+fn screen_effects_and_filters_go_through_sixms_screen() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        StartScreenEffect("DrugsMichaelAliensFight", 5, false)
+        AnimpostfxPlay("Rampage", 0, true)
+        StartScreenEffect("", 0, false)
+        SetTimecycleModifier("spectator5")
+        SetTimecycleModifierStrength(0.5)
+        running = { AnimpostfxIsRunning("Rampage"), AnimpostfxIsRunning("Other") }
+        "#,
+    )
+    .unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    vm.load("t", "AnimpostfxStop('Rampage') ClearTimecycleModifier() StopAllScreenEffects()").unwrap();
+    assert_eq!(vm.eval("return running").unwrap(), json!([true, false]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("screen.effect".into(), vec![json!("DrugsMichaelAliensFight")]),
+            ("screen.effect".into(), vec![json!("Rampage")]),
+            ("screen.filter".into(), vec![json!("spectator5"), json!({"strength": 1})]),
+            ("screen.filter".into(), vec![json!("spectator5"), json!({"strength": 0.5})]),
+            ("screen.effect_stop".into(), vec![json!("DrugsMichaelAliensFight")]),
+            ("screen.effect_stop".into(), vec![json!("Rampage")]),
+            ("screen.filter".into(), vec![Json::Null]),
+            ("screen.effect_stop".into(), vec![]),
+        ]
+    );
+
+    // A timed effect stopped early and started again, looping: the first
+    // timer is not the new one's. The same after stopping them all.
+    said.borrow_mut().clear();
+    vm.load("t", "AnimpostfxPlay('Rampage', 5, false) AnimpostfxStop('Rampage') AnimpostfxPlay('Rampage', 0, true)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Rampage')").unwrap(), json!(true));
+    vm.load("t", "AnimpostfxPlay('Dont', 5, false) AnimpostfxStopAll() AnimpostfxPlay('Dont', 0, true)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Dont')").unwrap(), json!(true));
+    assert!(!said_after_last_play(&said, "Rampage") && !said_after_last_play(&said, "Dont"), "no old timer stopped them");
+
+    // Case doesn't count, as in the host's hash: a timed "Glow" restarted
+    // as looping "glow" is the same effect, and its old timer leaves it be;
+    // stopped as "GLOW", it is stopped.
+    said.borrow_mut().clear();
+    vm.load("t", "AnimpostfxPlay('Glow', 5, false) AnimpostfxPlay('glow', 0, true)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert!(!said_after_last_play(&said, "Glow") && !said_after_last_play(&said, "glow"), "no old timer stopped it");
+    assert_eq!(vm.eval("return { AnimpostfxIsRunning('GLOW'), AnimpostfxIsRunning('Glow') }").unwrap(), json!([true, true]));
+    vm.load("t", "AnimpostfxStop('GLOW')").unwrap();
+    assert_eq!(vm.eval("return { AnimpostfxIsRunning('glow'), AnimpostfxIsRunning('Glow') }").unwrap(), json!([false, false]));
+
+    // Refreshed a thousand times, a long effect takes no timers: the
+    // resource's own still run. A timed effect ends with no timer at all.
+    said.borrow_mut().clear();
+    vm.load_fivem("t", "for _ = 1, 1000 do AnimpostfxPlay('Long', 600000, false) end fired = false Citizen.SetTimeout(5, function() fired = true end)").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert_eq!(vm.eval("return { fired, AnimpostfxIsRunning('Long') }").unwrap(), json!([true, true]));
+    vm.load_fivem("t", "local set = Citizen.SetTimeout Citizen.SetTimeout = function() error('no timers') end AnimpostfxPlay('Short', 5, false) Citizen.SetTimeout = set").unwrap();
+    assert!(run_for(&vm, 40).is_empty());
+    assert!(said_after_last_play(&said, "Short"), "ended on time");
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Short')").unwrap(), json!(false));
+    vm.load("t", "AnimpostfxStopAll()").unwrap();
+
+    // One the host doesn't take isn't running, and a refused filter leaves
+    // the strength on the one before it.
+    said.borrow_mut().clear();
+    vm.load("t", "effects_ok = false AnimpostfxPlay('Nope', 0, true) effects_ok = true").unwrap();
+    assert_eq!(vm.eval("return AnimpostfxIsRunning('Nope')").unwrap(), json!(false));
+    vm.load("t", "SetTimecycleModifier('kept') filter_ok = false SetTimecycleModifier('refused') filter_ok = true SetTimecycleModifierStrength(0.25)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("screen.effect".into(), vec![json!("Nope")]),
+            ("screen.filter".into(), vec![json!("kept"), json!({"strength": 1})]),
+            ("screen.filter".into(), vec![json!("refused"), json!({"strength": 1})]),
+            ("screen.filter".into(), vec![json!("kept"), json!({"strength": 0.25})]),
+        ]
+    );
+}
+
+/// Whether an `effect_stop` of `name` came after the last `effect` of it.
+fn said_after_last_play(said: &Said, name: &str) -> bool {
+    let log = logged(said);
+    let last_play = log.iter().rposition(|(f, a)| f == "screen.effect" && a.first() == Some(&json!(name)));
+    let last_stop = log.iter().rposition(|(f, a)| f == "screen.effect_stop" && a.first() == Some(&json!(name)));
+    matches!((last_play, last_stop), (Some(p), Some(s)) if s > p)
+}
+
+/// A blip set up the usual FiveM way gets through its name, display and
+/// range calls; its place reads back, and a route to it is the waypoint.
+#[test]
+fn blips_set_up_as_fivem_scripts_do() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local blip = AddBlipForCoord(100.0, 200.0, 30.0)
+        SetBlipSprite(blip, 52)
+        SetBlipDisplay(blip, 4)
+        SetBlipScale(blip, 0.8)
+        SetBlipColour(blip, 2)
+        SetBlipAsShortRange(blip, true)
+        BeginTextCommandSetBlipName("STRING")
+        AddTextComponentString("Shop")
+        EndTextCommandSetBlipName(blip)
+        local other = AddBlipForCoord(1, 2, 3)
+        SetBlipRoute(blip, true)
+        SetBlipRoute(other, false)
+        SetBlipRoute(blip, false)
+        SetBlipRoute(other, true)
+        RemoveBlip(other)
+        local at = GetBlipInfoIdCoord(blip)
+        got = { blip, at.x, at.y, at.z }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([41, 100, 200, 30]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("map.route".into(), vec![json!(100), json!(200), json!(30)]),
+            ("map.waypoint_release".into(), vec![json!(1)]),
+            ("map.route".into(), vec![json!(1), json!(2), json!(3)]),
+            ("map.waypoint_release".into(), vec![json!(2)]),
+            ("RemoveBlip".into(), vec![json!(42)]),
+        ]
+    );
+    // A route the game refused is not this resource's: turning it off or
+    // removing the blip leaves the waypoint alone.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(5, 6, 7) wp_ok = false SetBlipRoute(b, true) wp_ok = true SetBlipRoute(b, false) RemoveBlip(b)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![("map.route".into(), vec![json!(5), json!(6), json!(7)]), ("RemoveBlip".into(), vec![json!(43)])]
+    );
+    // A route, then the script's own waypoint: removing the old blip lets
+    // go of the route's number only, which the host no longer has.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(8, 9, 10) SetBlipRoute(b, true) map.waypoint(50, 60, 0) RemoveBlip(b)").unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("map.route".into(), vec![json!(8), json!(9), json!(10)]),
+            ("map.waypoint".into(), vec![json!(50), json!(60), json!(0)]),
+            ("map.waypoint_release".into(), vec![json!(3)]),
+            ("RemoveBlip".into(), vec![json!(44)]),
+        ]
+    );
+    // A route, the waypoint cleared, then one of the script's own: the
+    // route's number is older than the new one's, so removing the blip
+    // names only its own.
+    said.borrow_mut().clear();
+    vm.load("t", "local b = AddBlipForCoord(1, 1, 1) SetBlipRoute(b, true) map.waypoint() map.waypoint(70, 80, 0) mine = wp_token RemoveBlip(b)").unwrap();
+    let log = logged(&said);
+    let released = log.iter().find(|(f, _)| f == "map.waypoint_release").map(|(_, a)| a[0].clone());
+    assert_eq!(released, Some(json!(5)), "{log:?}");
+    assert_eq!(vm.eval("return mine").unwrap(), json!(7));
 }
 
 /// Animations, fades and the wanted level go through sixm's anim, screen and
@@ -1756,6 +2115,29 @@ fn anims_fades_and_wanted_go_through_sixms_own_functions() {
     );
 }
 
+/// The weapon in hand, as FiveM's scripts ask: bare hands are not a weapon,
+/// and another ped has none known.
+#[test]
+fn the_weapon_in_hand_is_read_as_fivem_asks() {
+    let (vm, _) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local function current(p) local ok, w = GetCurrentPedWeapon(p, true) return { ok, w } end
+        got = { current(me), IsPedArmed(me, 7), current(99), IsPedArmed(99, 7) }
+        held = "5595784f"
+        table.insert(got, current(me))
+        table.insert(got, IsPedArmed(me, 7))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        vm.eval("return got").unwrap(),
+        json!([[true, 0x362c337e], true, [false, 0x5595784f], false, [false, 0x5595784f], false])
+    );
+}
+
 /// A control is the key GTA V gives it on a keyboard: pressed, held and let
 /// go a frame later. Turning one off holds sixm's block while the script asks.
 #[test]
@@ -1790,18 +2172,230 @@ fn controls_are_their_keyboard_keys() {
     vm.fire("tick", &[]);
     off();
     vm.fire("tick", &[]);
-    assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true)])]);
+    assert_eq!(logged(&said), vec![("input.block".into(), vec![json!("attack"), json!(true), json!("fivem frame")])]);
     // Then false, still called each frame: let go on the first tick with no
     // true, and only once.
     shut();
     vm.fire("tick", &[]);
-    let both = vec![("input.block".into(), vec![json!("attack"), json!(true)]), ("input.block".into(), vec![json!("attack"), json!(false)])];
+    let both = vec![("input.block".into(), vec![json!("attack"), json!(true), json!("fivem frame")]), ("input.block".into(), vec![json!("attack"), json!(false), json!("fivem frame")])];
     assert_eq!(logged(&said), both);
     shut();
     vm.fire("tick", &[]);
     shut();
     vm.fire("tick", &[]);
     assert_eq!(logged(&said), both, "no second release");
+
+    // SetPlayerControl off holds its blocks across frames, a per-frame
+    // block of the same control doesn't let it go, and on gives them back.
+    said.borrow_mut().clear();
+    vm.load("t", "SetPlayerControl(PlayerId() + 1, false) SetPlayerControl(PlayerId(), false) SetPlayerControl(PlayerId(), 0)").unwrap();
+    let locked = ["INPUT_MOVE_UD", "INPUT_MOVE_LR", "INPUT_MOVE_UP_ONLY", "attack", "aim", "punch", "jump", "enter"];
+    let blocks = |on: bool| locked.iter().map(|n| ("input.block".to_string(), vec![json!(n), json!(on), json!("fivem lock")])).collect::<Vec<_>>();
+    assert_eq!(logged(&said), blocks(true), "once, for the player's own id only");
+    off();
+    vm.fire("tick", &[]);
+    shut();
+    vm.fire("tick", &[]);
+    vm.load("t", "EnableControlAction(0, 24)").unwrap();
+    vm.fire("tick", &[]);
+    // The per-frame claim comes and goes on its own; the lock's claims stay.
+    let frame = |on: bool| ("input.block".to_string(), vec![json!("attack"), json!(on), json!("fivem frame")]);
+    assert_eq!(logged(&said), [blocks(true), vec![frame(true), frame(false)]].concat(), "the lock's claims held while control is off");
+    assert_eq!(vm.eval("return { IsPlayerControlOn(PlayerId()), IsPlayerControlOn(PlayerId() + 1) }").unwrap(), json!([false, true]));
+    said.borrow_mut().clear();
+    vm.load("t", "SetPlayerControl(PlayerId(), true)").unwrap();
+    assert_eq!(logged(&said), blocks(false));
+    assert_eq!(vm.eval("return IsPlayerControlOn(PlayerId())").unwrap(), json!(true));
+
+    press("e");
+    assert_eq!(
+        vm.eval("return { GetControlNormal(0, 38), GetDisabledControlNormal(0, 38), GetControlUnboundNormal(0, 38), GetDisabledControlUnboundNormal(0, 38), GetControlNormal(0, 24), GetDisabledControlNormal(0, 999) }").unwrap(),
+        json!([1, 1, 1, 1, 0, 0])
+    );
+}
+
+/// `DrawMarker`, called each frame, keeps sixm's markers: the same ones again
+/// change nothing, and one not drawn again goes at the next frame.
+#[test]
+fn draw_marker_keeps_sixms_markers_while_drawn() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        near = true
+        CreateThread(function()
+            while true do
+                DrawMarker(1, 10.0, 20.0, 30.0, 0, 0, 0, 0, 0, 0, 1.5, 1.5, 1.0, 0, 150, 255, 100, false, true, 2, false)
+                if near then DrawMarker(2, 1, 2, 3, 0, 0, 0, 0, 180.0, 0, 0.3, 0.2, 0.15, 255, 255, 0, 255) end
+                Wait(0)
+            end
+        end)
+        "#,
+    )
+    .unwrap();
+    let e = run_for(&vm, 5);
+    assert!(e.is_empty(), "{e:?}");
+    let sets: Vec<_> = logged(&said).into_iter().filter(|(n, _)| n.starts_with("marker")).collect();
+    assert_eq!(
+        sets[..2],
+        [
+            ("marker.set".into(), vec![json!("fivem:1"), json!(10), json!("cylinder"), json!("blue"), json!(1.5), json!(100.0 / 255.0)]),
+            ("marker.set".into(), vec![json!("fivem:2"), json!(1), json!("chevron"), json!("yellow"), json!(0.3), json!(1)]),
+        ]
+    );
+    vm.load("t", "near = false").unwrap();
+    assert!(run_for(&vm, 5).is_empty());
+    let clears: Vec<_> = logged(&said).into_iter().filter(|(n, _)| n == "marker.clear").collect();
+    assert_eq!(clears, [("marker.clear".into(), vec![json!("fivem:2")])], "only the one not drawn again, once");
+}
+
+/// Markers that move every frame keep their last place until their turn:
+/// at most two changes go out a frame, the longest waiting first, so none is
+/// left behind. A refused draw takes the marker before it down.
+#[test]
+fn moving_markers_take_turns_and_a_refused_one_goes() {
+    let (vm, said) = game_vm();
+    vm.load_fivem("c.lua", "function draw(f) for i = 1, 5 do DrawMarker(1, f * 10 + i, 0, 0) end end").unwrap();
+    let sets = |said: &Said| logged(said).into_iter().filter(|(n, _)| n == "marker.set").collect::<Vec<_>>();
+    let mut before = 0;
+    let mut per_slot = [0usize; 5];
+    for f in 0..12 {
+        vm.load("t", &format!("draw({f})")).unwrap();
+        assert!(vm.fire("tick", &[]).is_empty());
+        let now = sets(&said);
+        let new = &now[before..];
+        if f == 0 {
+            assert_eq!(new.len(), 5, "new places stand at once");
+        } else {
+            assert_eq!(new.len(), 2, "frame {f}: two changes a frame");
+        }
+        for (_, args) in new {
+            let slot: usize = args[0].as_str().unwrap()["fivem:".len()..].parse().unwrap();
+            per_slot[slot - 1] += 1;
+        }
+        before = now.len();
+    }
+    let (low, high) = (per_slot.iter().min().unwrap(), per_slot.iter().max().unwrap());
+    assert!(*low >= 4 && high - low <= 3, "each in turn: {per_slot:?}");
+    assert!(logged(&said).iter().all(|(n, _)| n != "marker.clear"), "nothing taken down while drawn");
+
+    // A place sixm refuses: the marker before it goes, and it is said once.
+    for _ in 0..5 {
+        vm.load("t", "DrawMarker(1, 200000, 0, 0)").unwrap();
+        assert!(vm.fire("tick", &[]).is_empty());
+    }
+    let clears: Vec<_> = logged(&said).into_iter().filter(|(n, _)| n == "marker.clear").collect();
+    assert_eq!(clears[0], ("marker.clear".into(), vec![json!("fivem:1")]));
+    assert_eq!(clears.iter().filter(|(_, a)| a[0] == json!("fivem:1")).count(), 1, "{clears:?}");
+}
+
+#[test]
+fn does_player_exist_and_is_ped_a_player_on_server() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ped = GetPlayerPed(3)
+            return {
+                DoesPlayerExist(3),
+                DoesPlayerExist("3"),
+                DoesPlayerExist(0),
+                DoesPlayerExist(99),
+                DoesPlayerExist("nope"),
+                DoesPlayerExist(nil),
+                IsPedAPlayer(ped),
+                IsPedAPlayer(0),
+                IsPedAPlayer(0x10000 + 99),
+                IsPedAPlayer(nil),
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, true, false, false, false, false, true, false, false, false])
+    );
+}
+
+#[test]
+fn msgpack_round_trips_values_and_rejects_bad_inputs() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local t = {
+                a = 1,
+                b = -33,
+                c = 70000,
+                d = -70000,
+                f = 3.25,
+                s = "hello world",
+                ok = true,
+                no = false,
+                arr = { 10, 20, "x" },
+            }
+            local packed = msgpack.pack(t)
+            local back = msgpack.unpack(packed)
+            local nil_ok = msgpack.unpack(msgpack.pack(nil)) == nil
+            local trunc_ok = pcall(msgpack.unpack, "\x92\x01")
+            local cycle = {}
+            cycle.self = cycle
+            local cycle_ok = pcall(msgpack.pack, cycle)
+
+            local u64_exact = msgpack.unpack("\xcf\x00\x20\x00\x00\x00\x00\x00\x00")
+            local u64_over_ok = pcall(msgpack.unpack, "\xcf\x00\x20\x00\x00\x00\x00\x00\x01")
+            local i64_pos_exact = msgpack.unpack("\xd3\x00\x20\x00\x00\x00\x00\x00\x00")
+            local i64_pos_over_ok = pcall(msgpack.unpack, "\xd3\x00\x20\x00\x00\x00\x00\x00\x01")
+            local i64_neg_exact = msgpack.unpack("\xd3\xff\xe0\x00\x00\x00\x00\x00\x00")
+            local i64_neg_over_ok = pcall(msgpack.unpack, "\xd3\xff\xdf\xff\xff\xff\xff\xff\xff")
+            return {
+                type(packed) == "string",
+                back.a,
+                back.b,
+                back.c,
+                back.d,
+                back.f,
+                back.s,
+                back.ok,
+                back.no,
+                back.arr[1],
+                back.arr[3],
+                nil_ok,
+                trunc_ok,
+                cycle_ok,
+                u64_exact == 9007199254740992,
+                u64_over_ok,
+                i64_pos_exact == 9007199254740992,
+                i64_pos_over_ok,
+                i64_neg_exact == -9007199254740992,
+                i64_neg_over_ok,
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, 1, -33, 70000, -70000, 3.25, "hello world", true, false, 10, "x", true, false, false, true, false, true, false, true, false])
+    );
+}
+
+#[test]
+fn heading_and_angle_from_2d_vectors() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            return {
+                GetHeadingFromVector_2d(0, 1),
+                GetHeadingFromVector_2d(-1, 0),
+                GetHeadingFromVector_2d(0, -1),
+                GetHeadingFromVector_2d(1, 0),
+                GetHeadingFromVector_2d(0, 0),
+                math.abs(GetAngleBetween_2dVectors(1, 0, 0, 1) - 90) < 1e-6,
+                math.abs(GetAngleBetween_2dVectors(1, 0, -1, 0) - 180) < 1e-6,
+                GetAngleBetween_2dVectors(0, 0, 1, 0),
+            }
+            "#
+        )
+        .unwrap(),
+        json!([0, 90, 180, 270, 0, true, true, 0])
+    );
 }
 
 #[test]
@@ -1884,7 +2478,94 @@ fn cloud_posix_utc_and_local_time_return_valid_components() {
     );
 }
 
+#[test]
+fn shape_test_los_probe_and_material_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            r#"
+            __fivem.game = {
+                StartShapeTestRay = function(x1, y1, z1, x2, y2, z2, radius, mask, e)
+                    return if radius == 0.25 and mask == 2 and e == 7 then 42 else 0
+                end,
+                GetShapeTestResult = function(ray)
+                    if ray == 42 then return 2, 1, 10, 20, 30, 0, 0, 1, 99 end
+                    return 0, 0, 0, 0, 0, 0, 0, 1, 0
+                end,
+            }
+            "#,
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ray = StartShapeTestLosProbe(0, 0, 0, 10, 20, 30, 0.25, 2, 7)
+            local state, hit, pos, up, mat, ent = GetShapeTestResultIncludingMaterial(ray)
+            return { ray, state, hit, pos.x, pos.y, pos.z, up.z, mat, ent }
+            "#
+        )
+        .unwrap(),
+        json!([42, 2, 1, 10, 20, 30, 1, 0, 99])
+    );
+}
 
+#[test]
+fn promise_all_catch_and_json_encode_options() {
+    let (vm, _) = vm(true, &Info::default());
+    vm.load_fivem(
+        "promise_test.lua",
+        r#"
+        local p1 = promise.resolved("a")
+        local p2 = promise.new()
+        SetTimeout(5, function() p2:resolve("b") end)
+        local all_res
+        promise.all({ p1, p2, "c" }):next(function(v) all_res = v end)
+
+        local caught
+        promise.rejected("boom"):catch(function(err) caught = err end)
+
+        local empty_ok
+        promise.all({}):next(function(v) empty_ok = (#v == 0) end)
+
+        local reject_err
+        promise.all({ promise.resolved(1), promise.rejected("bad") }):catch(function(e) reject_err = e end)
+
+        CreateThread(function()
+            Wait(25)
+            local pretty = json.encode({ b = 2, a = { 1, 2 } }, { indent = true, sort_keys = true })
+            local sorted = json.encode({ b = 2, a = 1 }, { sort_keys = true })
+            local empty_same = json.encode({}, { indent = true }) == json.encode({})
+            local nan_fmt = json.encode({ x = 0/0 }, { indent = true }) == "{\n  \"x\": null\n}"
+            local deep = {}
+            local cur = deep
+            for _ = 1, 33 do cur.n = {}; cur = cur.n end
+            local plain_ok = pcall(json.encode, deep)
+            local fmt_ok = pcall(json.encode, deep, { indent = true, sort_keys = true })
+            RESULT = {
+                all_res[1],
+                all_res[2],
+                all_res[3],
+                caught,
+                empty_ok,
+                reject_err,
+                pretty == "{\n  \"a\": [\n    1,\n    2\n  ],\n  \"b\": 2\n}",
+                sorted == "{\"a\":1,\"b\":2}",
+                empty_same,
+                nan_fmt,
+                plain_ok,
+                fmt_ok,
+            }
+        end)
+        "#,
+    )
+    .unwrap();
+    run_for(&vm, 60);
+    assert_eq!(
+        vm.eval("return RESULT").unwrap(),
+        json!(["a", "b", "c", "boom", true, "bad", true, true, true, true, false, false])
+    );
+}
 #[test]
 fn register_client_event_and_ped_player_dead_aliases() {
     let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
@@ -1911,4 +2592,104 @@ fn register_client_event_and_ped_player_dead_aliases() {
     )
     .unwrap();
     assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
+}
+
+/// Where the mod gives the game's own `IsPedDeadOrDying` (dying counts), the
+/// dead-only alias does not replace it.
+#[test]
+fn the_games_dead_or_dying_wins_over_the_alias() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function() return false end, IsPedDeadOrDying = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem("d.lua", "GOT = { IsPedDeadOrDying(PlayerPedId(), true), IsPlayerDead(PlayerId()) }").unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, false]));
+}
+
+#[test]
+fn get_player_invincible_tracks_setters() {
+    let (vm, _) = vm_with("inv", false, &Info::default(), None, |vm, _| {
+        vm.load("mocks", "__fivem.game = { PlayerPedId = function() return 7 end, PlayerId = function() return 0 end }").unwrap();
+        vm.load("ped", "ped = { set = function() end }").unwrap();
+    });
+    vm.load_fivem(
+        "inv.lua",
+        r#"
+        local a = GetPlayerInvincible(PlayerId())
+        SetPlayerInvincible(PlayerId(), true)
+        local b = GetPlayerInvincible(PlayerId())
+        SetEntityInvincible(PlayerPedId(), false)
+        local c = GetPlayerInvincible(PlayerId())
+        GOT = { a, b, c }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([false, true, false]));
+}
+
+#[test]
+fn quat_type_rotation_inverse_and_slerp() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local id = quat()
+            local half = math.pi / 4
+            local rz = quat(math.cos(half), 0, 0, math.sin(half))
+            local rotated = rz * vector3(1, 0, 0)
+            local back = inv(rz) * rotated
+            local mid = slerp(id, rz, 0.5)
+            local q25_unit = slerp(id, rz, 0.25)
+            local q25_scaled = slerp(3 * id, 5 * rz, 0.25)
+            local q25_neg_scaled = slerp(3 * id, -5 * rz, 0.25)
+            local slerp_zero_ok = pcall(slerp, quat(0, 0, 0, 0), rz, 0.25)
+            local from_vecs = quat(vector3(1, 0, 0), vector3(0, 1, 0))
+            local rot2 = from_vecs * vector3(1, 0, 0)
+            local scaled_rot = (2 * rz) * vector3(1, 0, 0)
+            local raw_nonunit = quat(2, 0, 0, 2) * vector3(1, 0, 0)
+            local zero_ok = pcall(function() return quat(0, 0, 0, 0) * vector3(1, 0, 0) end)
+            return {
+                type(rz),
+                tostring(id),
+                math.abs(rotated.x) < 1e-6 and math.abs(rotated.y - 1) < 1e-6 and math.abs(rotated.z) < 1e-6,
+                math.abs(back.x - 1) < 1e-6 and math.abs(back.y) < 1e-6,
+                math.abs(#mid - 1) < 1e-6,
+                math.abs(rot2.x) < 1e-6 and math.abs(rot2.y - 1) < 1e-6,
+                rz * inv(rz) == id or math.abs((rz * inv(rz)).w - 1) < 1e-6,
+                math.abs(scaled_rot.x) < 1e-6 and math.abs(scaled_rot.y - 1) < 1e-6 and math.abs(#scaled_rot - 1) < 1e-6,
+                math.abs(raw_nonunit.x) < 1e-6 and math.abs(raw_nonunit.y - 1) < 1e-6 and math.abs(#raw_nonunit - 1) < 1e-6,
+                zero_ok,
+                #(q25_scaled - q25_unit) < 1e-6 and math.abs(#q25_scaled - 1) < 1e-6,
+                #(q25_neg_scaled - q25_unit) < 1e-6 and math.abs(#q25_neg_scaled - 1) < 1e-6,
+                slerp_zero_ok,
+            }
+            "#
+        )
+        .unwrap(),
+        json!(["quat", "quat(1, 0, 0, 0)", true, true, true, true, true, true, true, false, true, true, false])
+    );
+}
+
+#[test]
+fn point_in_angled_area_checks_width_length_and_optional_z() {
+    let (vm, _) = vm_with("area", true, &Info::default(), None, |_, _| {});
+    vm.load_fivem(
+        "area.lua",
+        r#"
+        -- Diagonal segment (0,0,0) -> (10,10,10), width 4 (half-width 2)
+        GOT = {
+            IsPointInAngledArea(5, 5, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(4, 6, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(2, 8, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(5, 5, 50, 0, 0, 0, 10, 10, 10, 4, false, false),
+            IsPointInAngledArea(5, 5, 50, 0, 0, 0, 10, 10, 10, 4, false, true),
+            IsPointInAngledArea(-1, -1, 5, 0, 0, 0, 10, 10, 10, 4, false, true),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([true, true, false, true, false, false]));
 }

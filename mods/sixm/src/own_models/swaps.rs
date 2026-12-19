@@ -454,6 +454,11 @@ impl Lazy {
         }
         Ok(())
     }
+    #[cfg(test)]
+    pub(super) fn staged_uv(&self, key: u64) -> Option<[f32; 2]> {
+        let h = self.halves.iter().find(|h| h.slot.as_ref().is_some_and(|(k, _)| *k == key))?;
+        h.part.corners.first()?.uv
+    }
     pub(super) fn disable(&self) {
         self.off.store(true, std::sync::atomic::Ordering::Release);
     }
@@ -493,22 +498,39 @@ impl Lazy {
         self.shapes_for(None)
     }
     pub(super) fn shapes_for(&self, key: Option<u64>) -> Vec<super::bounds::Shape> {
-        self.big
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| key.is_none_or(|key| {
-                let half = &self.halves[i * 2];
-                half.slot.as_ref().is_some_and(|(owner, route)| *owner == key && route.get().is_some())
-                    && !self.failed[*i].load(Relaxed)
-            }))
-            .filter_map(|(i, b)| Some((i, b, b.corners.get().and_then(Option::as_ref)?)))
-            .filter_map(|(_, b, (g, _, _))| {
-                let mut s = super::bounds::Shape::of(g.bytes())?;
-                // Made with the part's plan, off the game's thread: nothing is built here.
-                s.pieces = b.plan.as_ref().map(|p| p.pieces.clone()).unwrap_or_default();
-                Some(s)
-            })
-            .collect()
+        match key {
+            None => (0..self.big.len()).filter_map(|i| self.grown_shape(i)).collect(),
+            Some(key) => self.keyed_grown(Some(key)).into_iter().map(|(_, _, s)| s).collect(),
+        }
+    }
+    /// The shape of pair `i`'s corner half, if it went in grown.
+    fn grown_shape(&self, i: usize) -> Option<super::bounds::Shape> {
+        let b = &self.big[i];
+        let (g, _, _) = b.corners.get().and_then(Option::as_ref)?;
+        let mut s = super::bounds::Shape::of(g.bytes())?;
+        // Made with the part's plan, off the game's thread: nothing is built here.
+        s.pieces = b.plan.as_ref().map(|p| p.pieces.clone()).unwrap_or_default();
+        Some(s)
+    }
+    /// The pairs of models of their own keys (`key`, or every one) routed to their slot and not
+    /// left stock, with their key and their part's [`grow::digest`] (none without a plan: such
+    /// a part never grows).
+    fn keyed_pairs(&self, key: Option<u64>) -> impl Iterator<Item = (usize, u64, u64)> + '_ {
+        (0..self.big.len()).filter_map(move |i| {
+            let (owner, route) = self.halves[i * 2].slot.as_ref()?;
+            let digest = self.big[i].plan.as_ref()?.digest;
+            (key.is_none_or(|k| k == *owner) && route.get().is_some() && !self.failed[i].load(Relaxed))
+                .then_some((i, *owner, digest))
+        })
+    }
+    /// The digests of `key`'s parts: what its shapes are, whether this finder saw them load or not.
+    pub(super) fn keyed_digests(&self, key: u64) -> Vec<u64> {
+        self.keyed_pairs(Some(key)).map(|(_, _, d)| d).collect()
+    }
+    /// The grown shapes of keyed parts (`key`, or every key) this finder saw load: (key, digest,
+    /// shape).
+    pub(super) fn keyed_grown(&self, key: Option<u64>) -> Vec<(u64, u64, super::bounds::Shape)> {
+        self.keyed_pairs(key).filter_map(|(i, k, d)| Some((k, d, self.grown_shape(i)?))).collect()
     }
     /// The corner half grown, if the part's table holds the stock corner count and its planes.
     fn grown_corners(&self, h: &Half, b: &[u8], at: &dyn Site) -> Option<&Grown> {
@@ -775,6 +797,7 @@ mod tests {
                     position,
                     normal: [0., 0., 1.],
                     rgba: [0; 4],
+                    uv: None,
                 })
                 .to_vec(),
             triangles: vec![[0, 1, 2]],

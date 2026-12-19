@@ -49,6 +49,10 @@ pub(crate) fn hash(number: f64) -> Option<u32> {
 /// Bound game-thread native work after opening the name space.
 pub(crate) const PER_RESOURCE: usize = 16;
 pub(crate) const ALL: usize = 64;
+/// `input.block` claims (action and claim name) one resource may hold at
+/// once: four for each action it may block, so the host memory they take is
+/// bounded however a script names them.
+pub(crate) const CLAIMS_PER_RESOURCE: usize = 4 * PER_RESOURCE;
 
 #[cfg(test)]
 mod tests {

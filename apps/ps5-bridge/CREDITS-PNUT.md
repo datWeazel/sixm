@@ -9,4 +9,5 @@ rewritten by hand here; no file was copied as is. Each port is off by default:
 - Bridge (`--pnut` words): hits, world, cars, swings, punch, gate, mode, summon
 
 The original work is PNUT's; the licences of the projects they build on stay as they are
-(Leonida Duo and FasterMP sources: GPL-3.0-or-later, see the trees' own licence files).
+(FasterMP: GPL-3.0-or-later, see its LICENSE. Leonida Duo is based on OpenLeonidaLoader, a reconstruction of AlexZero's
+LeonidaLoader; we have found no licence from the original author, see README-OpenLeonidaLoader.md).

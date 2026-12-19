@@ -74,6 +74,7 @@ mod tests {
                     position,
                     normal: [0., 0., 1.],
                     rgba: [0; 4],
+                    uv: None,
                 })
                 .into(),
             triangles: vec![[0, 1, 2], [0, 2, 3]],

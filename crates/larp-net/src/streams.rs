@@ -21,7 +21,7 @@ use tokio::time::timeout;
 use crate::{Error, tls};
 mod cache;
 pub mod sound;
-pub use cache::{Downloads, Prompt};
+pub use cache::{Downloads, NOT_OURS, Prompt};
 
 /// A file that came whole, matched its hash and passed its check: ready for the game (a texture)
 /// or for FasterMP (a sound).

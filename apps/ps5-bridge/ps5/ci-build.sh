@@ -4,6 +4,9 @@
 #   apps/ps5-bridge/ps5/ci-build.sh <out folder>
 # Writes <out>/sixm-bridge-ps5.elf and its sha256. Nothing is baked in: the bridge reads
 # /data/sixm-bridge/args.txt on the console.
+# One ELF: the game side (apps/ps5-bridge/game, Leonida Duo) is built first and goes inside the bridge,
+# which sends it to the console's ELF loader at start. <out>/LeonidaLoader.elf is kept too, for players who
+# load it by hand with --no-inject.
 set -euo pipefail
 OUT="$(mkdir -p "$1" && cd "$1" && pwd)"
 D="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,7 +24,14 @@ unzip -q "$W/sdk.zip" -d "$W"
 SDK="$(dirname "$(find "$W" -path '*/bin/prospero-clang' -print -quit)")/.."
 SDK="$(cd "$SDK" && pwd)"
 rustup toolchain install "$NIGHTLY" --profile minimal --component rust-src
-PS5_FEATURES=ps5-voice PS5_NIGHTLY="$NIGHTLY" PS5_PAYLOAD_SDK="$SDK" LLVM_DIR=/usr/lib/llvm-18 bash "$D/ps5/build-bridge-ps5.sh"
+# The game side: the menu image (freestanding, LLVM 18 here), then the loader that carries it.
+G="$D/game"
+make -C "$G/LeonidaMenu" CLANG=/usr/lib/llvm-18/bin/clang LD=/usr/lib/llvm-18/bin/ld.lld
+PATH="/usr/lib/llvm-18/bin:$PATH" make -C "$G/LeonidaLoader" PS5_PAYLOAD_SDK="$SDK" LLVM_CONFIG=/usr/lib/llvm-18/bin/llvm-config
+export SIXM_GAME_SIDE_ELF="$G/LeonidaLoader/LeonidaLoader.elf"
+cp "$SIXM_GAME_SIDE_ELF" "$OUT/LeonidaLoader.elf"
+PS5_FEATURES=ps5-voice,game-side PS5_NIGHTLY="$NIGHTLY" PS5_PAYLOAD_SDK="$SDK" LLVM_DIR=/usr/lib/llvm-18 bash "$D/ps5/build-bridge-ps5.sh"
 E="${CARGO_TARGET_DIR:-$D/../../target}/x86_64-sie-ps5-std/release/sixm-ps5-bridge"
 cp "$E" "$OUT/sixm-bridge-ps5.elf"
 (cd "$OUT" && sha256sum sixm-bridge-ps5.elf > sixm-bridge-ps5.elf.sha256 && cat sixm-bridge-ps5.elf.sha256)
+(cd "$OUT" && sha256sum LeonidaLoader.elf)

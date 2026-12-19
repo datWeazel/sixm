@@ -515,6 +515,12 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     });
     give!("GetPedMaxHealth", |g, e: Value| g.ped(&e).and_then(|e| g.of(n::GET_PED_MAX_HEALTH, e)).map_or(0, |r| r.int()));
     give!("IsEntityDead", |g, (e, _): (Value, Value)| g.entity(&e).is_some_and(|e| g.is(n::IS_ENTITY_DEAD, e)));
+    // A ped's state, as death, revive and animation scripts ask it.
+    give!("IsPedDeadOrDying", |g, (e, _): (Value, Value)| {
+        g.ped(&e).and_then(|e| g.ask(n::IS_PED_DEAD_OR_DYING, &Args::new().guid(e).bool(true))).is_some_and(|r| r.bool())
+    });
+    give!("IsPedRagdoll", |g, e: Value| g.ped(&e).is_some_and(|e| g.is(n::IS_PED_RAGDOLL, e)));
+    give!("IsPedMale", |g, e: Value| g.ped(&e).is_some_and(|e| g.is(n::IS_PED_MALE, e)));
     give!("GetEntityModel", |g, e: Value| g.entity(&e).map_or(0.0, |e| g.model_of(e)));
     give!("GetOffsetFromEntityInWorldCoords", |g, (e, x, y, z): (Value, f32, f32, f32)| {
         let ok = [x, y, z].iter().all(|v| v.is_finite() && v.abs() < 100_000.0);
@@ -739,6 +745,29 @@ mod tests {
             low,
             high: 0x7a_0001,
         }
+    }
+
+    /// A ped's dead, ragdolled and male reads are the game's, for a ped only.
+    #[test]
+    fn ped_states_are_the_games() {
+        use crate::vehicle_lights::tests::fake_host;
+        let m = fake_host::test_mod();
+        fake_host::answer(n::DOES_ENTITY_EXIST, 1);
+        fake_host::answer(n::IS_ENTITY_A_PED, 1);
+        fake_host::answer(n::IS_PED_DEAD_OR_DYING, 1);
+        fake_host::answer(n::IS_PED_RAGDOLL, 1);
+        fake_host::answer(n::IS_PED_MALE, 0);
+        let vm = Vm::new("peds", sixm_script::Limits::CLIENT, |_| {}).unwrap();
+        let t = vm.lua().create_table().unwrap();
+        let g = Rc::new(Game { m, handles: RefCell::default(), said: RefCell::default(), blips: RefCell::default() });
+        let ped = g.number(Some(Guid { low: 41, high: 42 }));
+        add(&g, &vm, &t, Rc::new(|| None)).unwrap();
+        vm.lua().globals().set("game", t).unwrap();
+        vm.lua().globals().set("ped", ped).unwrap();
+        let said = vm.eval("return {game.IsPedDeadOrDying(ped, true), game.IsPedRagdoll(ped), game.IsPedMale(ped), game.IsPedRagdoll(0), game.IsPedDeadOrDying(nil)}").unwrap();
+        assert_eq!(said, serde_json::json!([true, true, false, false, false]));
+        let calls = fake_host::take_calls();
+        assert!(calls.iter().any(|(h, a)| *h == n::IS_PED_DEAD_OR_DYING && a.len() == 3 && a[2] == 1), "with its bool: {calls:?}");
     }
 
     /// FiveM's clock reads are the game's own clock.

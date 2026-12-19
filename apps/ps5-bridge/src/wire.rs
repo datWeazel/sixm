@@ -21,6 +21,191 @@ pub const CMD_TELEPORT: u8 = 2;
 pub const CMD_DAMAGE: u8 = 3;
 pub const CMD_CAPTURE: u8 = 4;
 
+/// M15b60: u32 blocked, u32 hidden (PS pad bits): buttons the game must not see. Sent on change and every
+/// MASK_REFRESH while not zero; the Duo lets go by itself after 2 s without one.
+pub const CMD_INPUT_MASK: u8 = 53;
+pub const MASK_REFRESH: std::time::Duration = std::time::Duration::from_millis(500);
+
+pub fn input_mask((blocked, hidden): (u32, u32)) -> Vec<u8> {
+    let mut b = header(T_CMD);
+    b.push(CMD_INPUT_MASK);
+    for m in [blocked, hidden] {
+        b.extend_from_slice(&(m & crate::keymap::MASKABLE).to_le_bytes());
+    }
+    b
+}
+
+/// XEL port: what the server we are on needs of the PS5 (a mask of `feat`), each second while it isn't 0. Answered with
+/// T_FEATURES: u8 1 it may (0: switches.txt says no_xel), u8 the mask it took, u8 those it has.
+pub const CMD_FEATURES: u8 = 66;
+pub const T_FEATURES: u8 = 0x69;
+pub mod feat {
+    pub const FX: u16 = 1;
+    pub const ANIM: u16 = 2;
+    pub const SCENE: u16 = 4;
+    pub const HEALTH: u16 = 8;
+    pub const TEXT: u16 = 16;
+    pub const CARS: u16 = 32;
+    pub const LOOKS: u16 = 64;
+    pub const WEAPON: u16 = 128;
+}
+pub fn features(mask: u16) -> Vec<u8> {
+    let mut b = header(T_CMD);
+    b.push(CMD_FEATURES);
+    b.extend_from_slice(&mask.to_le_bytes());
+    b
+}
+/// XEL port: `weapon_step`: u8 number, u32 the weapon to give and take in hand (0: nothing asked). Answered with T_EQUIP: u8
+/// number, u8 0 under way, 1 in hand, 2 not come, 3 not in hand, 4 not on foot / alive, 5 another body, u8 0.
+pub const CMD_EQUIP: u8 = 67;
+pub const T_EQUIP: u8 = 0x6A;
+pub fn equip(serial: u8, weapon: u32) -> Vec<u8> {
+    let mut b = header(T_CMD);
+    b.extend_from_slice(&[CMD_EQUIP, serial]);
+    b.extend_from_slice(&weapon.to_le_bytes());
+    b
+}
+
+/// XEL port: L1 / R1 chords the Duo keeps from the game, told as `input_mask` is.
+pub const CMD_CHORDS: u8 = 65;
+pub fn chords(c: [u32; 3]) -> Vec<u8> {
+    let mut b = header(T_CMD);
+    b.push(CMD_CHORDS);
+    for m in c { b.extend_from_slice(&m.to_le_bytes()); }
+    b
+}
+
+/// Whether the mask goes out now: it changed, or a standing one is due again.
+pub fn mask_due(now: (u32, u32), sent: (u32, u32), since: std::time::Duration) -> bool {
+    now != sent || now != (0, 0) && since >= MASK_REFRESH
+}
+
+/// M15b66 (195): u8 max, u8 set, u8 serial; 255 = not given. The highest wanted level the server allows and one to set
+/// now (done once per serial). Sent each second; the Duo gives the game its own back 4 s after the last one.
+pub const CMD_WANTED: u8 = 55;
+/// PS5 -> bridge (Duo M15b66), each second and on change: u8 level, u8 max, u8 being arrested.
+pub const T_WANTED: u8 = 0x60;
+
+pub fn wanted(max: Option<u8>, set: Option<u8>, serial: u8) -> Vec<u8> {
+    let mut b = header(T_CMD);
+    b.extend_from_slice(&[CMD_WANTED, max.map_or(255, |v| v.min(6)), set.map_or(255, |v| v.min(6)), serial]);
+    b
+}
+
+/// (level, being arrested)
+pub fn get_wanted(b: &[u8]) -> Option<(u8, bool)> {
+    (b.len() >= 3 && b[0] <= 6).then(|| (b[0], b[2] != 0))
+}
+
+/// M15b72: clothes for our own player: u8 serial, u64 model they are for, u8 n, n x (u32 item, u32 variant; 0 = the
+/// item's own). Sent each second; n 0: nothing. The Duo only dresses a body the server gave.
+pub const CMD_WEAR: u8 = 71;
+/// PS5 -> bridge (Duo M15b72): u8 serial, u8 state (0 waiting, 1 on, 2 failed, 3 story body), u8 items taken.
+pub const T_WEAR: u8 = 0x6B;
+/// PNUT's: where the cars the server made for our player stand: u8 version 1, u8 n (at most 3), n x { u32 object id, f32 x, y, z,
+/// f32 heading, pitch, roll in degrees }.
+pub const T_CARS: u8 = 0x70;
+#[derive(Clone, Debug, PartialEq)]
+pub struct CarPose { pub id: u32, pub pos: [f32; 3], pub heading: f32, pub pitch: f32, pub roll: f32 }
+pub fn get_cars(p: &[u8]) -> Option<Vec<CarPose>> {
+    if p.len() < 2 || p[0] != 1 || p[1] > 3 || p.len() != 2 + 28 * p[1] as usize { return None; }
+    p[2..].chunks_exact(28).map(|c| {
+        let f = |i: usize| f32::from_le_bytes(c[4 * i..4 * i + 4].try_into().unwrap());
+        let q = CarPose { id: u32::from_le_bytes(c[..4].try_into().unwrap()), pos: [f(1), f(2), f(3)], heading: f(4), pitch: f(5), roll: f(6) };
+        (q.id != 0 && q.pos.iter().all(|v| v.abs() < 100_000.0) && [q.heading, q.pitch, q.roll].iter().all(|v| v.abs() <= 720.0)).then_some(q)
+    }).collect()
+}
+#[test]
+fn the_cars_places_are_read_whole_or_not() {
+    let mut b = vec![1u8, 1]; b.extend(7u32.to_le_bytes()); for v in [1f32, 2.0, 3.0, 90.0, 0.5, -0.5] { b.extend(v.to_le_bytes()); }
+    assert_eq!(get_cars(&b), Some(vec![CarPose { id: 7, pos: [1.0, 2.0, 3.0], heading: 90.0, pitch: 0.5, roll: -0.5 }]));
+    assert!(get_cars(&b[..29]).is_none() && get_cars(&[1, 4]).is_none() && get_cars(&[2, 0]).is_none());
+    b[6..10].copy_from_slice(&f32::NAN.to_le_bytes()); assert!(get_cars(&b).is_none());
+}
+/// PS5 -> bridge (XEL port), every 2 s: u8 1: panels are HUD text, so longer words fit; 2 x u8 0.
+pub const T_UI: u8 = 0x66;
+
+pub fn wear(serial: u8, model: u64, items: &[(u32, u32)]) -> Vec<u8> {
+    let items = &items[..items.len().min(32)];
+    let mut b = header(T_CMD);
+    b.extend_from_slice(&[CMD_WEAR, serial]);
+    b.extend_from_slice(&model.to_le_bytes());
+    b.push(items.len() as u8);
+    for (i, v) in items { b.extend_from_slice(&i.to_le_bytes()); b.extend_from_slice(&v.to_le_bytes()); }
+    b
+}
+
+/// (serial, state, items taken)
+pub fn get_wear(b: &[u8]) -> Option<(u8, u8, u8)> {
+    (b.len() == 3 && b[1] <= 3 && b[2] <= 32).then(|| (b[0], b[1], b[2]))
+}
+
+/// M15b71: how dark the black cover over the game is (u8, 0 clear to 255 black). Sent as it changes and each half
+/// second; without one for 2 s the Duo clears it by itself.
+pub const CMD_LABELS: u8 = 74;
+/// M15b76: the words scripts put in the world that are near `ear` (np_label.h): at most 6, 24 letters each.
+pub fn labels(near: &[crate::labels::Near]) -> Vec<u8> {
+    let near = &near[..near.len().min(6)];
+    let mut b = vec![b'S', b'X', b'B', b'1', 9, CMD_LABELS, near.len() as u8];
+    for l in near {
+        for v in [l.at[0], l.at[1], l.at[2] + l.style.height, l.range] { b.extend_from_slice(&v.to_le_bytes()); }
+        b.extend_from_slice(&l.style.colour.unwrap_or([255, 246, 236]));
+        b.push((l.style.size * 100.0).round() as u8);
+        let mut t = crate::pages::plain(&l.text).trim().to_owned();
+        if t.len() > 24 { t.truncate(22); t.push_str(".."); }
+        if t.is_empty() { t.push('?'); }
+        b.push(t.len() as u8);
+        b.extend_from_slice(t.as_bytes());
+    }
+    b
+}
+pub const CMD_FADE: u8 = 70;
+
+pub fn fade(dark: u8) -> Vec<u8> {
+    let mut b = header(T_CMD);
+    b.extend_from_slice(&[CMD_FADE, dark]);
+    b
+}
+
+/// M15b70: what scripts do with the car our player drives: u8 serial, u8 action (1 repair, 2 flip; once per serial), u8
+/// lights (0 the game's, 1 off, 2 on), u8 engine (the same). Sent each second; the Duo lets go 4 s after the last one.
+pub const CMD_CAR: u8 = 56;
+/// PS5 -> bridge (Duo M15b70), twice a second: u8 flags, u16 broken parts, f32 body, 3 f32 the waypoint.
+pub const T_CAR: u8 = 0x61;
+
+pub fn car((serial, action, lights, engine): (u8, u8, u8, u8)) -> Vec<u8> {
+    let mut b = header(T_CMD);
+    b.extend_from_slice(&[CMD_CAR, serial, action, lights, engine]);
+    b
+}
+
+/// The car our player is in, and their waypoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CarReport {
+    pub in_car: bool,
+    pub driving: bool,
+    pub still: bool,
+    pub on_side: bool,
+    pub parts: u16,
+    pub body: f32,
+    pub waypoint: Option<[f32; 3]>,
+}
+
+pub fn get_car(b: &[u8]) -> Option<CarReport> {
+    if b.len() != 19 { return None; }
+    let f = |i: usize| f32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+    let way = [f(7), f(11), f(15)];
+    Some(CarReport {
+        in_car: b[0] & 1 != 0,
+        driving: b[0] & 3 == 3,
+        still: b[0] & 4 != 0,
+        on_side: b[0] & 8 != 0,
+        parts: u16::from_le_bytes([b[1], b[2]]),
+        body: Some(f(3)).filter(|v| v.is_finite())?.clamp(0.0, 1.0),
+        waypoint: (b[0] & 16 != 0 && way.iter().all(|v| v.is_finite() && v.abs() < 50_000.0)).then_some(way),
+    })
+}
+
 /// The most bytes of one PANEL part (rows past it go in the next part).
 const PART: usize = 1100;
 /// The most bytes of a span's text on the wire.
@@ -118,12 +303,28 @@ pub fn to_ps5(serials: &mut [u16; 2], what: &ToPs5) -> Vec<Vec<u8>> {
             b.extend_from_slice(&model.unwrap_or(0).to_le_bytes());
             vec![b]
         }
-        ToPs5::Teleport(p) => {
+        ToPs5::SkinAgain(model) => {
+            let mut b = header(T_CMD);
+            b.push(CMD_SKIN);
+            b.extend_from_slice(&model.to_le_bytes());
+            b.push(1); // also when it is the model we have
+            vec![b]
+        }
+        ToPs5::SkinLook(model, look) => {
+            let mut b = header(T_CMD);
+            b.push(CMD_SKIN);
+            b.extend_from_slice(&model.to_le_bytes());
+            b.push(1);
+            b.extend_from_slice(&look.to_le_bytes());
+            vec![b]
+        }
+        ToPs5::Teleport(p, ground) => {
             let mut b = header(T_CMD);
             b.push(CMD_TELEPORT);
             for v in p {
                 b.extend_from_slice(&v.to_le_bytes());
             }
+            if *ground { b.push(1); } // the Duo finds the ground there itself (M15b73)
             vec![b]
         }
     }
@@ -144,9 +345,13 @@ pub fn damage(from: u32, damage: i32, weapon: u64, bone: i32, kind: u8) -> Vec<u
 
 /// While on, the PS5 keeps its controller from the game (a box is open);
 /// u8 on, u8 typing.
-pub fn capture(on: bool, typing: bool) -> Vec<u8> {
+/// then (XEL port) u8 length and what is typed, for the keyboard's title; a Duo before it reads no further.
+pub fn capture(on: bool, typing: bool, title: &str) -> Vec<u8> {
     let mut b = header(T_CMD);
     b.extend_from_slice(&[CMD_CAPTURE, on as u8, typing as u8]);
+    let mut t = crate::pages::plain(title);
+    t.truncate(39);
+    if typing && !t.is_empty() { b.push(t.len() as u8); b.extend_from_slice(t.as_bytes()); }
     b
 }
 
@@ -333,6 +538,19 @@ mod pnut_tests {
     use larp_net::flags;
     use larp_net::proto::{Density, WeatherSegment};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn input_mask_layout_and_refresh() {
+        let m = input_mask((0x0200, 0x0010));
+        assert_eq!(m, [b'S', b'X', b'B', b'1', 9, 53, 0, 2, 0, 0, 0x10, 0, 0, 0]);
+        let all = input_mask((u32::MAX, u32::MAX));
+        assert_eq!(&all[6..], [0xf6, 0xff, 0, 0, 0xf6, 0xff, 0, 0], "no Options, Create, PS or touchpad");
+        let ms = Duration::from_millis;
+        assert!(mask_due((1, 0), (0, 0), ms(0)) && mask_due((0, 0), (1, 0), ms(0)), "a change goes at once");
+        assert!(!mask_due((2, 0), (2, 0), ms(499)) && mask_due((2, 0), (2, 0), ms(500)));
+        assert!(!mask_due((0, 0), (0, 0), ms(60_000)), "nothing held back: nothing sent");
+        assert!(MASK_REFRESH * 3 < Duration::from_secs(2), "two lost datagrams don't let go");
+    }
 
     #[test]
     fn world_is_twenty_bytes() {

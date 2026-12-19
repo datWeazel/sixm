@@ -1,0 +1,9 @@
+# Wardrobe variant scan
+
+`wv` is wardrobe variants, not weather values. On request, the scanner creates a temporary appearance request, merges the current player look into it, and reads its item/variant hash pairs from the appearance-request slot table at `0xB506570` (stride `0x80`, item count `+0x4c`, pair-array pointer `+0x50`). The request handle's low 16 bits select the slot. The request is released even if the merge fails; invalid handles and missing player peds are not released.
+
+For each equipped item, registry lookup at `0x82deb0` against `0xE95FB08` follows up to eight item/parent definitions. The record array at definition `+0x10` has `+0x0c` records, each `0xb8` bytes; their first dword is a variant hash. The scanner retains up to eight distinct hashes and displays a row only when at least two exist and the item's category (`+0x18`) matches one of the first 320 wardrobe categories. It scans at most 255 request items and emits at most 24 rows. Category labels and variant words are resolved through the embedded tables; unknown variants display their low 16 bits as `Variant XXXX`. The row title combines category and item name. The current selected index matches the request's variant hash, defaulting to zero when absent.
+
+On wardrobe variants page `0x1a`, the first changed, valid selection is queued as `g_wdReq` (item hash) and `g_wdVar` (variant hash), provided no wardrobe request is pending. Actual application is performed by the separate wardrobe request path. The coordinates native is called during scanning although its result is unused. The scan increments the menu revision even when it cannot obtain a player or request.
+
+The exact semantic names of registry definition fields and variant records are inferred from their usage; no claim is made about their full engine types. Category table's existing field `text_offset` is used as the category hash here, while `u_08` is the text offset.

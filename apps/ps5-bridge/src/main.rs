@@ -40,8 +40,25 @@ fn stamp() -> String {
 macro_rules! log { ($($a:tt)*) => { println!("{} {}", crate::stamp(), format!($($a)*)) } }
 
 mod companion;
+mod effects; // XEL port
+mod anim; // XEL port
+mod natives; // M15b75
+mod sounds; // M15b75
+mod fivem; // M15b76
+#[path = "../../../mods/sixm/src/labels.rs"]
+#[allow(dead_code)]
+mod labels; // M15b76: FasterMP's own rules
+mod scene; // XEL port
+mod fade; // M15b71
+mod canvas; // the PC look
 mod host;
+mod kiwi;
+mod osk;
+mod keymap; // M15b60
+mod nui_keys; // M15b65
 mod nui_menu; // M15b50m
+mod pages; // built-in pages
+mod xel_page;
 #[cfg(any(feature = "voice", feature = "voice-link"))]
 mod voice;
 #[cfg(not(any(feature = "voice", feature = "voice-link")))]
@@ -130,10 +147,10 @@ fn pad_presses(wire: &mut u32, p: u32) -> u32 {
     pressed
 }
 
-struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, ps5_voice: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf, pnut: wire::Pnut }
+struct Args { loader: Option<String>, update: bool, exit_after: Option<Duration>, feed: bool, open_mic: bool, ps5_voice: bool, ps5_keyboard: bool, server: String, name: String, key: PathBuf, listen: String, fp: Option<String>, build: Option<u32>, ps5: Option<SocketAddr>, companion: Option<String>, list: String, cache: PathBuf, pnut: wire::Pnut }
 
 /// M15b51m: what this program is, in Hello (`client`) and the join event.
-pub const CLIENT: &str = "sixm-ps5-bridge M15b56 (FasterMP 195)";
+pub const CLIENT: &str = "sixm-ps5-bridge M15b76 (FasterMP 195)";
 const TAG: &str = " [PS5]";
 /// M15b51m: the player name with " [PS5]" on the end, always, so every server's join log ("#N name (key) in") shows a
 /// PS5 player. The base is cut on a character so the whole fits the server's 32 (it trims, drops control characters,
@@ -151,8 +168,24 @@ fn ps5_name(name: &str) -> String {
     format!("{}{TAG}", if base.is_empty() { "Player" } else { base })
 }
 
+/// M15b75: no server's sounds at all: `--no-sounds` (the player's choice).
+static NO_SOUNDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(!cfg!(feature = "voice-link"));
+/// The one server we could only join without its sounds (it insisted on other files, or its download failed).
+/// Another server still gets its sounds; this one gets them again after the bridge restarts.
+static NO_SOUNDS_AT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// `--no-inject`: don't send the game side this bridge carries (a Duo sent by hand, or a test).
+static NO_INJECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn sounds_for(server: &str) -> bool {
+    !NO_SOUNDS.load(std::sync::atomic::Ordering::Relaxed)
+        && NO_SOUNDS_AT.lock().unwrap_or_else(|e| e.into_inner()).as_deref() != Some(server)
+}
+fn connect(a: &Args, server: &str, id: Identity, fp: Option<&str>) -> Result<Client, larp_net::Error> {
+    if !sounds_for(server) { return Client::connect_build(server, &a.name, id, fp, a.build); }
+    Client::connect_sounds(server, &a.name, id, fp, a.build, a.cache.with_file_name("sounds-cache"), sounds::DOWNLOAD_MOST)
+}
+
 fn args() -> Result<Args, String> {
-    let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, ps5_voice: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
+    let mut a = Args { loader: if cfg!(feature = "ps5") { Some("127.0.0.1:9021".into()) } else { None }, update: true, exit_after: None, feed: false, open_mic: false, ps5_voice: false, ps5_keyboard: false, server: String::new(), name: "PS5".into(), key: "ps5.key".into(), listen: "0.0.0.0:30180".into(), fp: None, build: Some(larp_net::BUILD), ps5: None,
         companion: Some("0.0.0.0:30182".into()), list: larp_net::list::DEFAULT_LIST.into(), cache: "resources-cache".into(), pnut: wire::Pnut::default() };
     let mut it = arg_list().into_iter();
     while let Some(x) = it.next() {
@@ -173,13 +206,16 @@ fn args() -> Result<Args, String> {
             // voice through the PS5's own mic and TV: off unless asked for, until the game side stops its mic by
             // itself when the bridge goes quiet (PROTOCOL.md, SPEAK)
             "--ps5-voice" => a.ps5_voice = true,
+            "--ps5-keyboard" => a.ps5_keyboard = true, // it stops the game while it is up
+            "--no-sounds" => NO_SOUNDS.store(true, std::sync::atomic::Ordering::Relaxed), // M15b75
+            "--no-inject" => NO_INJECT.store(true, std::sync::atomic::Ordering::Relaxed), // the game side is loaded another way
             "--list" => a.list = val()?,
             "--cache" => a.cache = val()?.into(),
             "--loader" => a.loader = Some(val()?),
             "--no-update" => a.update = false,
             "--exit-after" => a.exit_after = Some(Duration::from_secs(val()?.parse().map_err(|_| "bad --exit-after")?)),
             "-h" | "--help" => return Err(String::new()),
-            s if s.starts_with('-') => return Err(format!("unknown option {s}")),
+            s if s.starts_with('-') => return Err(unknown_option(s)),
             s => a.server = s.to_string(),
         }
     }
@@ -232,6 +268,27 @@ fn own_ip() -> Option<std::net::IpAddr> {
 }
 
 mod self_update;
+mod game_side; // one ELF: the bridge carries and installs the game side
+
+/// Logged once when no game has linked 20 s after the start.
+const NOT_LINKED_HINT: &str = "PS5 not linked: the bridge runs, but nothing has come from the game. The game side isn't running in GTA. \
+    Walk around in story mode, send LeonidaLoader once, and check that L3 + Square opens the menu. The bridge links by itself after that.";
+
+/// An unknown option, with the two usual args.txt mistakes spelled out.
+fn unknown_option(s: &str) -> String {
+    if s.contains(char::is_whitespace) {
+        format!("unknown option {s} (args.txt takes one item per line: put the value on its own line)")
+    } else {
+        format!("unknown option {s} (a name or value must not start with dashes: put it on the line under its option, like --name)")
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn args_mistakes_are_explained() {
+    assert!(unknown_option("--Player1").contains("must not start with dashes"));
+    assert!(unknown_option("--fp 0123").contains("one item per line"));
+}
 
 /// What to tell a PS5 player whose bridge a server turned away for its build
 /// (`ours`), or None for any other refusal. The server's own text is for PC
@@ -239,10 +296,11 @@ mod self_update;
 fn out_of_date(reason: &str, ours: u32) -> Option<String> {
     let theirs = larp_net::same_build::wanted(reason).filter(|b| *b != ours)?;
     let which = if theirs > ours { "a newer" } else { "an older" };
+    // FasterMP-PS5 package: it ships one bridge per server build in elf/ (named for the build), so point there first.
     Some(format!(
         "This bridge is for FasterMP build {ours}, but the server runs {which} build, {theirs}. \
-         Download sixm-bridge-ps5.elf from the FasterMP release for build {theirs} \
-         (github.com/traidy2222/FasterMP/releases) and send that one."
+         Send the FasterMP-PS5 package's bridge for build {theirs} instead (elf/build-{theirs}/ in the package; \
+         if it has none, get a newer FasterMP-PS5 package), or ask the server owner to move to build {ours}."
     ))
 }
 
@@ -251,7 +309,7 @@ fn out_of_date(reason: &str, ours: u32) -> Option<String> {
 fn a_build_refusal_says_which_bridge_to_get() {
     let refused = larp_net::same_build::refusal(195, Some(194));
     let text = out_of_date(&refused, 194).unwrap();
-    assert!(text.contains("for FasterMP build 194") && text.contains("a newer build, 195") && text.contains("sixm-bridge-ps5.elf"), "{text}");
+    assert!(text.contains("for FasterMP build 194") && text.contains("a newer build, 195") && text.contains("elf/build-195/"), "{text}");
     assert!(!text.contains("F9"), "no PC advice: {text}");
     assert!(out_of_date(&larp_net::same_build::refusal(193, Some(194)), 194).unwrap().contains("an older build, 193"));
     // Not a build refusal, or the same build: left as it was.
@@ -273,6 +331,11 @@ fn arg_list() -> Vec<String> {
         v
     }
 }
+
+/// M15b66: a file of this name in the working folder (on the PS5 /data/sixm-bridge) stops the bridge.
+const STOP_FILE: &str = "stop";
+/// Without the game this long, the bridge leaves the server (long enough for a crash or a restart of GTA).
+const NO_GAME: Duration = Duration::from_secs(600);
 
 #[cfg(feature = "ps5")]
 const PS5_DIR: &str = "/data/sixm-bridge";
@@ -298,12 +361,14 @@ fn main() {
     #[cfg(feature = "ps5")]
     ps5_setup();
     let started = Instant::now();
+    let mut link_hint = false;
     let _ = larp_net::CLIENT.set(CLIENT.to_string()); // M15b51m
+    host::offer_195(); // M15b59: no station audio, no gestures
     let a = match args() {
         Ok(a) => a,
         Err(e) => {
             if !e.is_empty() { eprintln!("{e}"); }
-            eprintln!("usage: sixm-ps5-bridge <server ip[:port]> [--name PS5] [--key ps5.key] [--listen 0.0.0.0:30180] [--fp FINGERPRINT] [--build N] [--ps5 IP[:30181]]\n       [--companion 0.0.0.0:30182 | --no-companion] [--list URL] [--cache resources-cache]\n       [--feed] [--open-mic] [--pnut hits,world,cars,swings,punch,gate,mode,summon|all]");
+            eprintln!("usage: sixm-ps5-bridge <server ip[:port]> [--name PS5] [--key ps5.key] [--listen 0.0.0.0:30180] [--fp FINGERPRINT] [--build N] [--ps5 IP[:30181]]\n       [--companion 0.0.0.0:30182 | --no-companion] [--list URL] [--cache resources-cache]\n       [--feed] [--open-mic] [--ps5-voice] [--pnut hits,world,cars,swings,punch,gate,mode,summon|all]");
             std::process::exit(2);
         }
     };
@@ -313,7 +378,15 @@ fn main() {
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
     // Retried: a bridge that just handed over to this one may hold it a moment longer.
-    let sock = self_update::retry(|| UdpSocket::bind(&a.listen))
+    let mut asked = false;
+    let sock = self_update::retry(|| UdpSocket::bind(&a.listen).inspect_err(|e| {
+        // M15b66: an older bridge still has it: ask it to leave (it looks for this file twice a second)
+        if cfg!(feature = "ps5") && e.kind() == std::io::ErrorKind::AddrInUse && !asked {
+            asked = true;
+            log!("a bridge is already running: asking it to stop");
+            let _ = std::fs::write(STOP_FILE, "");
+        }
+    }))
         .unwrap_or_else(|e| { eprintln!("can't listen on {}: {e}", a.listen); std::process::exit(1) });
     #[cfg(not(feature = "ps5"))]
     sock.set_read_timeout(Some(Duration::from_millis(5))).ok();
@@ -323,13 +396,22 @@ fn main() {
     sock.set_nonblocking(true).ok();
     watchdog();
     log!("SXB1 listening on {} for the PS5", a.listen);
+    // One ELF: the game side goes into GTA from here; nothing else to send.
+    match a.loader.clone() {
+        Some(loader) if game_side::carried() && !NO_INJECT.load(std::sync::atomic::Ordering::Relaxed) => {
+            log!("game side: sending it to the ELF loader at {loader}");
+            game_side::install(loader, |text| log!("{text}"));
+        }
+        _ if game_side::carried() => log!("game side: not sent (--no-inject, or no ELF loader)"),
+        _ => {}
+    }
 
     // Joins the server, retrying every 3 s (the server may be down or restarting).
     let join = |a: &Args, server: &str, fp: Option<&str>| -> Client {
         loop {
             let identity = Identity::load_or_create(&a.key).unwrap_or_else(|e| { eprintln!("key {}: {e}", a.key.display()); std::process::exit(1) });
             log!("joining {} as {:?} (key {}, build {:?})", server, a.name, &identity.public_hex()[..8], a.build);
-            match Client::connect_build(server, &a.name, identity, fp, a.build) {
+            match connect(a, server, identity, fp) {
                 Ok(c) => return c,
                 Err(e) => { log!("can't connect: {e}; retrying in 3 s"); std::thread::sleep(Duration::from_secs(3)); }
             }
@@ -344,6 +426,7 @@ fn main() {
     // M15: the server's client scripts run here (host.rs); the companion page
     // (companion.rs) gives the player a keyboard, the server browser and the log.
     let mut host = host::Host::new(a.cache.clone());
+    if a.ps5_keyboard { host.ps5_keyboard(); }
     let caps_file = std::path::PathBuf::from("caps.txt"); // M15b49m: the working folder (on the PS5 /data/sixm-bridge)
     host.set_server(&caps_file, &server);
     let page = a.companion.as_deref().and_then(|addr| match self_update::retry(|| companion::start(addr)) {
@@ -369,8 +452,15 @@ fn main() {
     let mut last_host_tick = Instant::now();
     let mut capture_sent = (false, false);
     let mut last_capture = Instant::now();
+    let (mut wear_sent, mut last_wear) = (0u8, Instant::now()); // M15b72
+    let (mut fade_sent, mut last_fade) = (0u8, Instant::now()); // M15b71
+    let (mut car_sent, mut last_car) = ((0u8, 0u8, 0u8, 0u8), Instant::now()); // M15b70
+    let (mut wanted_sent, mut last_wanted, mut was_arrested) = ((None, None, 0u8), Instant::now(), false); // M15b66
+    let (mut chords_sent, mut last_chords) = ([0u32; 3], Instant::now()); // XEL port
+    let (mut mask_sent, mut last_mask) = ((0, 0), Instant::now()); // M15b60
     let mut last_page = Instant::now();
     let mut last_panels = Instant::now();
+    let mut cv = canvas::Link::new();
     // the server browser
     let mut servers: Vec<larp_net::list::Listed> = Vec::new();
     let mut servers_note = String::from("not fetched yet");
@@ -389,6 +479,8 @@ fn main() {
     // M15b50-pnut (PNUT's The Block ports, each only with its --pnut word)
     let pn = a.pnut;
     let mut own_vehicles: HashSet<u32> = HashSet::new();
+    let mut own_car: Option<u32> = None; // the server's car we are driving
+    let mut car_place = CarPlace::default(); // XEL port
     let mut last_world = Instant::now() - Duration::from_secs(10);
     let mut my_swing: Option<Instant> = None;
     let mut own_at: Option<([f32; 3], u16, Instant)> = None;
@@ -415,6 +507,9 @@ fn main() {
     let mut from_ps5 = 0u64;
     let mut to_ps5 = 0u64;
     let mut last_status = Instant::now() - Duration::from_secs(10);
+    let _ = std::fs::remove_file(STOP_FILE); // left over, or meant for the one before
+    let mut stop_look = Instant::now();
+    let mut game_seen = Instant::now();
     let mut last_report = Instant::now();
     let mut last_ping = Instant::now();
     let mut buf = [0u8; 1500];
@@ -427,6 +522,15 @@ fn main() {
         if a.exit_after.is_some_and(|d| started.elapsed() >= d) && !STOP.load(Ordering::SeqCst) {
             log!("--exit-after reached: leaving the server");
             STOP.store(true, Ordering::SeqCst);
+        }
+        // M15b70: GTA closed and the bridge forgotten: don't stay on the server as a player who never moves
+        if cfg!(feature = "ps5") && game_seen.elapsed() >= NO_GAME && !STOP.load(Ordering::SeqCst) {
+            log!("no word from the game for {} minutes: leaving the server", NO_GAME.as_secs() / 60);
+            STOP.store(true, Ordering::SeqCst);
+        }
+        if stop_look.elapsed() >= Duration::from_millis(500) {
+            stop_look = Instant::now();
+            if std::fs::remove_file(STOP_FILE).is_ok() { log!("the file \"stop\" is there: leaving the server"); STOP.store(true, Ordering::SeqCst); }
         }
         if let Some(update) = self_update::ready() {
             match update {
@@ -455,6 +559,10 @@ fn main() {
         if STOP.load(Ordering::SeqCst) {
             let said = client.farewell().say(None, Duration::from_millis(1500));
             if let Some(to) = ps5 {
+                if host.skin_home() { for d in wire::to_ps5(&mut serials, &host::ToPs5::Skin(None)) { let _ = sock.send_to(&d, to); } } // M15b72
+                let _ = sock.send_to(&wire::features(0), to); // XEL port
+                // no panel stays behind (the Duo clears them itself only once a bridge has been silent for 20 s)
+                for k in 0..2 { for d in wire::to_ps5(&mut serials, &host::ToPs5::Panel(k, None)) { let _ = sock.send_to(&d, to); } }
                 let mut b = header(T_STATUS);
                 b.extend_from_slice(&[0; 11]);
                 put_name(&mut b, "bridge stopped", 120);
@@ -485,13 +593,16 @@ fn main() {
                 voice::from_ps5(&b[8..]);
                 continue;
             }
-            if !matches!(b[4], T_HELLO | T_STATE | wire::T_PAD | wire::T_HIT | wire::T_TEXT) && !(b[4] == wire::T_SWING && pn.swings) {
+            if !matches!(b[4], T_HELLO | T_STATE | wire::T_PAD | wire::T_HIT | wire::T_TEXT | wire::T_WANTED | wire::T_CAR | wire::T_CARS | wire::T_WEAR | wire::T_FEATURES | wire::T_EQUIP | effects::T_EFFECTS | effects::T_CARRIED | effects::T_HEALTH | natives::T_RESULT | anim::T_ANIM | scene::T_SCENE | scene::T_PEOPLE | wire::T_UI | canvas::T_CANVAS) && !(b[4] == wire::T_SWING && pn.swings) {
                 if unknown_logged.insert(b[4]) { log!("PS5 sent unknown type {} (logged once)", b[4]); }
                 dropped += 1;
                 continue;
             }
             if ps5 != Some(from) {
                 log!("PS5 at {from}");
+                host.effects_again(); // XEL port
+                pages::set_wide(false);
+                cv.forget();
                 // a new session of the game side: nothing held or switched on carries over to it
                 #[cfg(feature = "voice-link")]
                 if let Some(old) = ps5 { let _ = sock.send_to(&voice::release_ps5(), old); }
@@ -526,6 +637,14 @@ fn main() {
                         was_dead = dead;
                         own_at = Some((s.pos, s.flags, Instant::now()));
                         host.set_own(s.pos, s.heading);
+                        host.set_own_state(s.clone());
+                        host.set_own_moves(s.velocity, s.flags & flags::RAGDOLL != 0); // M15b76
+                        host.set_in_car(s.flags & flags::IN_VEHICLE != 0); // M15b60
+                        host.set_dead(s.flags & flags::DEAD != 0);
+                        host.set_car_model(if s.flags & flags::IN_VEHICLE != 0 { s.vehicle } else { 0 });
+                        own_car = (s.seat_parent != 0 && s.flags & flags::DRIVER != 0).then_some(s.seat_parent);
+                        // XEL port: the server's car we drive: its place is ours to tell, as the PC client does
+                        if s.seat_parent != 0 && own_vehicles.contains(&s.seat_parent) && s.flags & flags::DRIVER != 0 { car_place.drive(&client, &s); }
                         client.send_state(s);
                     }
                 }
@@ -537,6 +656,28 @@ fn main() {
                         let chord = host::action("hotmic").map_or(0, |a| a.1);
                         if chord != 0 && p & chord != chord { hot_mic_ready = true; }
                         pad_seen = Instant::now();
+                    }
+                }
+                wire::T_FEATURES | wire::T_EQUIP | effects::T_EFFECTS | effects::T_CARRIED | effects::T_HEALTH | natives::T_RESULT | anim::T_ANIM | scene::T_SCENE | scene::T_PEOPLE => host.effects_report(b[4], &b[5..n]), // XEL port
+                canvas::T_CANVAS => if cv.report(&b[5..n]) { log!("canvas: {}", if canvas::on() { "the PS5 draws XEL's pages as on PC" } else { "off" }); },
+                wire::T_UI => if n == 8 { pages::set_wide(b[5] & 1 != 0); } // XEL port
+                wire::T_CARS => for p in wire::get_cars(&b[5..n]).unwrap_or_default() {
+                    // not the one we drive: its place comes with our own state
+                    let driven = own_car == Some(p.id);
+                    if own_vehicles.contains(&p.id) && !driven && let Some(m) = client.with_view(|v| v.objects.get(&p.id).map(|o| o.model)) { car_place.stands(&client, p.id, m, &p); }
+                },
+                wire::T_CAR => if let Some(c) = wire::get_car(&b[5..n]) { host.car_report(c); } // M15b70
+                wire::T_WEAR => if let Some((serial, state, on)) = wire::get_wear(&b[5..n]) { host.wear_report(serial, state, on); } // M15b72
+                // M15b66: our player's wanted level; scripts and the server hear of a change, and of an arrest
+                wire::T_WANTED => {
+                    if let Some((level, arrested)) = wire::get_wanted(&b[5..n]) {
+                        if host.wanted_report(level).is_some() { log!("wanted level {level}"); client.wanted_changed(level); }
+                        if arrested && !was_arrested && let Some((p, _, _)) = own_at {
+                            log!("being arrested at level {level}");
+                            client.busted(p, level);
+                            host.busted(p, level);
+                        }
+                        was_arrested = arrested;
                     }
                 }
                 wire::T_TEXT => {
@@ -625,7 +766,7 @@ fn main() {
                     let at = to.and_then(|t| client.view().states.get(&t).map(|(s, _)| s.pos));
                     match (at, ps5) {
                         (Some(p), Some(addr)) if p.iter().all(|v| v.is_finite() && v.abs() < 100_000.0) && p[2] > -300.0 && p[2] < 3000.0 => {
-                            for d in wire::to_ps5(&mut serials, &host::ToPs5::Teleport([p[0] + 2.0, p[1], p[2] + 0.5])) { let _ = sock.send_to(&d, addr); }
+                            for d in wire::to_ps5(&mut serials, &host::ToPs5::Teleport([p[0] + 2.0, p[1], p[2] + 0.5], false)) { let _ = sock.send_to(&d, addr); }
                             log!("summoned to #{}: teleporting the PS5 there", to.unwrap_or(0));
                         }
                         _ => log!("a summon of the PS5 player could not be followed"),
@@ -633,10 +774,12 @@ fn main() {
                 }
             }
             // M15b50-pnut: a vehicle the server made for our player: only our game can make it (CMD 5), and remove it (CMD 6)
-            if pn.cars {
+            { // M15b75: on every server, as on PC
                 if let Event::Object(o) = &e {
                     if o.kind == ObjectKind::Vehicle && o.tag == 0 && Some(o.owner) == client.view().id {
                         if let Some(to) = ps5 {
+                            host.use_cars();
+                            if let Some(m) = host.features_out() { let _ = sock.send_to(&wire::features(m), to); }
                             let _ = sock.send_to(&wire::spawn_vehicle(o.id, o.model, o.pos, o.heading, o.auto_place), to);
                             own_vehicles.insert(o.id);
                             log!("told the PS5 to create vehicle {} ({:x})", o.id, o.model);
@@ -650,6 +793,8 @@ fn main() {
                     }
                 }
             }
+            // M15b66: the server sets or clears our player's wanted level
+            match &e { Event::WantedSet(l) => host.wanted_from_server(*l), Event::WantedClear => host.wanted_from_server(0), _ => {} }
             // M15b50-pnut: a player we show swung: the PS5 plays it on their puppet (CMD 8), one in 150 ms per player
             if let (true, Event::Melee { from, target }) = (pn.swings, &e) {
                 if let Some(to) = ps5 {
@@ -692,9 +837,20 @@ fn main() {
                 while notices.len() > 30 { notices.pop_front(); }
                 if let Some(to) = ps5 { let _ = sock.send_to(&wire::notify(&text, 15_000), to); }
                 rejoin_at = Some(Instant::now() + Duration::from_secs(60));
-            } else if let Event::Disconnected(_) | Event::Refused(_) = e {
-                log!("server link closed; rejoining in 3 s");
-                rejoin_at = Some(Instant::now() + Duration::from_secs(3));
+            } else if let Event::Disconnected(why) | Event::Refused(why) = &e {
+                // M15b75: a server that insists on files we don't take, or a download that failed: join without its sounds
+                if why.contains(larp_net::streams::NOT_OURS) || why.contains("download") {
+                    log!("server sounds: off for {server} until the bridge starts again ({why})");
+                    *NO_SOUNDS_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(server.clone());
+                }
+                // FasterMP-PS5: the disconnect that follows a build refusal must not undo its one-minute wait
+                // (it did: the bridge asked every 3 s)
+                if rejoin_at.is_some_and(|t| t > Instant::now() + Duration::from_secs(3)) {
+                    log!("server link closed; asking again in a minute (the server runs another build)");
+                } else {
+                    log!("server link closed; rejoining in 3 s");
+                    rejoin_at = Some(Instant::now() + Duration::from_secs(3));
+                }
             }
         }
         stage(4);
@@ -710,6 +866,7 @@ fn main() {
             }
             known.clear();
             sent_to_ps5.clear();
+            own_vehicles.clear(); // XEL port
             host.stop_all();
             client = join(&a, &server, server_fp.as_deref());
             said_mode = false; // M15b50-pnut
@@ -733,6 +890,11 @@ fn main() {
             for id in view.players.keys() { client.ping(*id); }
         }
         let ps5_live = ps5.is_some() && ps5_seen.elapsed() < Duration::from_secs(5);
+        // M15b61: "not linked" alone told players nothing; say once what is missing
+        if ps5.is_none() && !link_hint && started.elapsed() > Duration::from_secs(20) {
+            link_hint = true;
+            log!("{NOT_LINKED_HINT}");
+        }
         if let (false, true, Some(_to)) = (ps5_live, ps5_was_live, ps5) {
             log!("PS5 silent for 5 s: mic released, hot mic off");
             hot_mic = false;
@@ -743,6 +905,7 @@ fn main() {
             }
         }
         ps5_was_live = ps5_live;
+        if ps5_live { game_seen = Instant::now(); }
         // hot mic belongs to one session on one server: not joined (a drop, a rejoin, another server) ends it, and
         // only a new press turns it on again
         if hot_mic && !client.joined() { log!("hot mic off (not joined)"); hot_mic = false; }
@@ -827,6 +990,7 @@ fn main() {
             let was_open = browser.open;
             if let Some(i) = browser.pad(edges, pad_held, host.texting(), &servers, &server) { inbox.push(i); }
             if browser.open || was_open { edges = 0; }
+            host.set_overlay(browser.open); // M15b60
             // hot mic (FasterMP's action, R1 + Left on the PS5): talk without holding the touchpad, until pressed again
             let hot_chord = host::action("hotmic").map_or(0, |a| a.1);
             let chord_pressed = host::pad_action(edges, pad_held, 0, hot_chord);
@@ -857,10 +1021,11 @@ fn main() {
                         // one try: a server that is down leaves the player where they are
                         log!("PS5 player picked server {addr}");
                         let tried = Identity::load_or_create(&a.key).map_err(|e| e.to_string())
-                            .and_then(|id| Client::connect_build(&addr, &a.name, id, fp.as_deref(), a.build).map_err(|e| e.to_string()));
+                            .and_then(|id| connect(&a, &addr, id, fp.as_deref()).map_err(|e| e.to_string()));
                         match tried {
                             Ok(c) => {
                                 host.stop_all();
+                                own_vehicles.clear(); // XEL port
                                 if let Some(to) = ps5 {
                                     for gone in known.drain() { let mut b = header(T_LEFT); b.extend_from_slice(&gone.to_le_bytes()); let _ = sock.send_to(&b, to); }
                                 }
@@ -900,7 +1065,16 @@ fn main() {
             #[cfg(feature = "voice-link")]
             if let (true, Some(to)) = (ps5_live, ps5) {
                 let on = a.ps5_voice && client.joined() && host.running().iter().any(|r| r == "voice") && !voice.failed;
-                for d in voice::to_ps5(on, talk, &mut speak_flag) { let _ = sock.send_to(&d, to); }
+                let frames = voice::to_ps5(on, talk, &mut speak_flag);
+                for mut d in frames {
+                    d[5] = if on { u8::from(talk) } else { 2 }; // 2: no voice chat, the mic stays shut
+                    let _ = sock.send_to(&d, to);
+                }
+                for d in host.sounds_out() { let _ = sock.send_to(&d, to); }
+            }
+            if let Some(d) = &client.downloads {
+                host.sounds_take(d.take_staged());
+                if let Some(s) = d.status(true) { log!("server sounds: {s}"); }
             }
             let out = host.tick(&client, &client.view(), &a.name, edges, pad_held);
             for o in &out {
@@ -915,6 +1089,9 @@ fn main() {
                     _ => {}
                 }
                 if browser.open && matches!(o, host::ToPs5::Panel(0, _)) { continue; }
+                // drawn as on PC: the text panel goes
+                if let host::ToPs5::Panel(k, Some(p)) = o { if cv.show(*k as usize, Some(&p.look)) { if let (true, Some(to)) = (ps5_live, ps5) { for d in wire::to_ps5(&mut serials, &host::ToPs5::Panel(*k, None)) { let _ = sock.send_to(&d, to); } } continue; } }
+                if let host::ToPs5::Panel(k, None) = o { cv.show(*k as usize, None); }
                 if let (true, Some(to)) = (ps5_live, ps5) {
                     for d in wire::to_ps5(&mut serials, o) { let _ = sock.send_to(&d, to); }
                 }
@@ -939,7 +1116,8 @@ fn main() {
             // the server browser's panel, when it changed; closed: the scripts' panel comes back
             let shown = browser.open.then(|| browser.panel(&servers, &servers_note, &server));
             if shown != browser.sent {
-                let p = if browser.open { shown.clone() } else { panels[0].clone() };
+                let mut p = if browser.open { shown.clone() } else { panels[0].clone() };
+                if cv.show(0, p.as_ref().map(|p| &p.look)) { p = None; }
                 if let (true, Some(to)) = (ps5_live, ps5) {
                     for d in wire::to_ps5(&mut serials, &host::ToPs5::Panel(0, p)) { let _ = sock.send_to(&d, to); }
                 }
@@ -951,20 +1129,72 @@ fn main() {
                 if let (true, Some(to)) = (ps5_live, ps5) {
                     for (k, p) in panels.iter().enumerate() {
                         let p = if k == 0 && browser.open { &browser.sent } else { p };
-                        if p.is_some() {
+                        if p.is_some() && !cv.show(k, p.as_ref().map(|p| &p.look)) {
                             for d in wire::to_ps5(&mut serials, &host::ToPs5::Panel(k as u8, p.clone())) { let _ = sock.send_to(&d, to); }
                         }
                     }
                 }
             }
+            if let (true, Some(to)) = (ps5_live, ps5) { for d in cv.tick(host.xel_on(), Instant::now()) { let _ = sock.send_to(&d, to); } }
             // keys: while a box is open the PS5 keeps its controller from the game
-            let cap = (host.capturing() || browser.open, host.texting());
+            let cap = (host.capturing() || browser.open, host.ps5_typing());
             if let (true, Some(to)) = (ps5_live, ps5) {
+                // M15b76: the game opens its keyboard when typing begins: a second text right after the first begins anew
+                if host.take_retype() && cap.1 && capture_sent.1 { let _ = sock.send_to(&wire::capture(cap.0, false, ""), to); capture_sent = (cap.0, false); }
                 if cap != capture_sent || (cap.0 && last_capture.elapsed() > Duration::from_secs(1)) {
                     capture_sent = cap;
                     last_capture = Instant::now();
-                    let _ = sock.send_to(&wire::capture(cap.0, cap.1), to);
+                    let _ = sock.send_to(&wire::capture(cap.0, cap.1, &host.typing_title()), to);
                 }
+            }
+            // M15b60: buttons the scripts keep from the game (input.block / input.hide_pad)
+            let mask = host.input_mask();
+            if let (true, Some(to), true) = (ps5_live, ps5, wire::mask_due(mask, mask_sent, last_mask.elapsed())) {
+                (mask_sent, last_mask) = (mask, Instant::now());
+                let _ = sock.send_to(&wire::input_mask(mask), to);
+            }
+            let c = host.chords();
+            if let (true, Some(to), true) = (ps5_live, ps5, c != chords_sent || c != [0; 3] && last_chords.elapsed() >= wire::MASK_REFRESH) {
+                (chords_sent, last_chords) = (c, Instant::now());
+                let _ = sock.send_to(&wire::chords(c), to);
+            }
+            // M15b66: the wanted level's limit and a level to set
+            let w = host.wanted_out(view.world_now().map(|w| w.effective_max_wanted_with(view.mod_bits)));
+            if let (true, true, Some(to), true) = (client.joined(), ps5_live, ps5, w != wanted_sent || last_wanted.elapsed() >= Duration::from_secs(1)) {
+                (wanted_sent, last_wanted) = (w, Instant::now());
+                let _ = sock.send_to(&wire::wanted(w.0, w.1, w.2), to);
+            }
+            // M15b72: clothes for our own player
+            if let (true, true, Some(to), Some((serial, model, items))) = (client.joined(), ps5_live, ps5, host.wear_out()) {
+                if serial != wear_sent || last_wear.elapsed() >= Duration::from_secs(1) {
+                    (wear_sent, last_wear) = (serial, Instant::now());
+                    let _ = sock.send_to(&wire::wear(serial, model, &items), to);
+                }
+            }
+            // XEL port: what this server needs of the PS5, before what uses it
+            host.xel_step(Some(&client));
+            if let (true, Some(to)) = (ps5_live, ps5) {
+                if let Some(m) = host.features_out() { let _ = sock.send_to(&wire::features(m), to); }
+            }
+            // XEL port: map.marks, marker.*, seat.*, weapon.remove, health.*
+            if let (true, true, Some(to)) = (client.joined(), ps5_live, ps5) {
+                for d in host.effects_out() { let _ = sock.send_to(&d, to); }
+            }
+            // M15b75: a game function or two for scripts
+            if let (true, Some(to)) = (ps5_live, ps5) {
+                for d in host.natives_out() { let _ = sock.send_to(&d, to); }
+            }
+            // M15b71: screen.fade
+            let dark = host.fade_out();
+            if let (true, true, Some(to), true) = (client.joined(), ps5_live, ps5, dark != fade_sent || last_fade.elapsed() >= Duration::from_millis(500)) {
+                (fade_sent, last_fade) = (dark, Instant::now());
+                let _ = sock.send_to(&wire::fade(dark), to);
+            }
+            // M15b70: what scripts do with our car
+            let c = host.car_out();
+            if let (true, true, Some(to), true) = (client.joined(), ps5_live, ps5, c != car_sent || last_car.elapsed() >= Duration::from_secs(1)) {
+                (car_sent, last_car) = (c, Instant::now());
+                let _ = sock.send_to(&wire::car(c), to);
             }
             if let Some(p) = &page {
                 if last_page.elapsed() > Duration::from_millis(200) {
@@ -988,6 +1218,7 @@ fn main() {
             }
         }
 
+        car_place.rest(&client, |id| own_vehicles.contains(&id));
         stage(9);
         if last_report.elapsed() > Duration::from_secs(10) {
             last_report = Instant::now();
@@ -1013,6 +1244,42 @@ pub unsafe extern "C" fn getentropy(buf: *mut libc::c_void, len: usize) -> libc:
     unsafe extern "C" { fn getrandom(buf: *mut libc::c_void, len: usize, flags: u32) -> isize; }
     if len > 256 { unsafe { *libc::__error() = libc::EIO }; return -1; }
     if unsafe { getrandom(buf, len, 0) } == len as isize { 0 } else { -1 }
+}
+
+/// XEL port: where the server's cars we made stand (objects.rs `parked_state`, GPL-3.0-or-later): 15 times a second while we
+/// drive one, then its last place once a second, as PC clients do for a parked car of theirs.
+#[derive(Default)]
+struct CarPlace { seq: u32, start: Option<Instant>, cars: std::collections::BTreeMap<u32, (PlayerState, Instant)> }
+impl CarPlace {
+    fn state(&mut self, s: &PlayerState) -> PlayerState {
+        self.seq = self.seq.wrapping_add(1);
+        PlayerState { seq: self.seq, time: self.start.get_or_insert_with(Instant::now).elapsed().as_millis() as u32, pos: s.pos, heading: s.heading, pitch: s.pitch,
+            roll: s.roll, speed: s.speed, velocity: s.velocity, vehicle: s.vehicle, doors: s.doors, flags: s.flags & flags::ENGINE, ..Default::default() }
+    }
+    fn drive(&mut self, client: &Client, s: &PlayerState) {
+        if self.cars.get(&s.seat_parent).is_some_and(|c| c.1.elapsed() < Duration::from_millis(60)) { return; }
+        let o = self.state(s);
+        client.send_object_state(s.seat_parent, o.clone());
+        self.cars.insert(s.seat_parent, (PlayerState { speed: 0.0, velocity: [0.0; 3], flags: 0, ..o }, Instant::now()));
+    }
+    /// Where the PS5 says one stands that nobody drives: without it the server takes a new car for one that never came (KiwiRP
+    /// then makes it again and again). The report is PNUT's (Duo np_pnut.inc).
+    fn stands(&mut self, client: &Client, id: u32, model: u64, p: &wire::CarPose) {
+        if self.cars.get(&id).is_some_and(|c| c.0.vehicle == model && c.1.elapsed() < Duration::from_millis(400)) { return; }
+        if !self.cars.contains_key(&id) { log!("our car {id} stands at {:.1},{:.1},{:.1}", p.pos[0], p.pos[1], p.pos[2]); }
+        let o = self.state(&PlayerState { pos: p.pos, heading: p.heading, pitch: p.pitch, roll: p.roll, vehicle: model, ..Default::default() });
+        client.send_object_state(id, o.clone());
+        self.cars.insert(id, (o, Instant::now()));
+    }
+    fn rest(&mut self, client: &Client, ours: impl Fn(u32) -> bool) {
+        self.cars.retain(|id, _| ours(*id));
+        let due: Vec<(u32, PlayerState)> = self.cars.iter().filter(|c| c.1.1.elapsed() >= Duration::from_secs(1)).map(|(id, c)| (*id, c.0.clone())).collect();
+        for (id, s) in due {
+            let o = self.state(&s);
+            client.send_object_state(id, o.clone());
+            self.cars.insert(id, (o, Instant::now()));
+        }
+    }
 }
 
 /// M15c: the server browser on the TV, FasterMP's way (its menu action, R1 + Up): the public list as a
@@ -1063,12 +1330,12 @@ impl Browser {
 
     fn panel(&self, servers: &[larp_net::list::Listed], note: &str, here: &str) -> host::Panel {
         use host::{Row, Tone::Named};
-        let cut = |t: &str, n: usize| -> String { let t: String = t.chars().filter(|c| !c.is_control()).collect(); if t.chars().count() > n { t.chars().take(n - 1).collect::<String>() + "~" } else { t } };
+        let cut = |t: &str, n: usize| pages::cut(t.trim(), n);
         let mut rows = vec![Row { band: 1, spans: vec![(0, format!("Servers ({})", servers.len()), Named(1)), (28, "R1+Up / Circle".into(), Named(2))] }];
         if !note.is_empty() { rows.push(Row { band: 0, spans: vec![(0, cut(note, 44), Named(2))] }); }
         let top = self.sel.saturating_sub(BROWSER_ROWS - 1).min(servers.len().saturating_sub(BROWSER_ROWS));
         for (i, s) in servers.iter().enumerate().skip(top).take(BROWSER_ROWS) {
-            let mut spans = vec![(0, cut(&s.listing.name, 30), Named(0)), (32, format!("{}/{}", s.listing.players.len(), s.listing.max_players), Named(3))];
+            let mut spans = vec![(0, cut(&s.listing.name, 31), Named(0)), (32, format!("{}/{}", s.listing.players.len(), s.listing.max_players), Named(3))];
             if s.join == here { spans.push((40, "here".into(), Named(4))); }
             rows.push(Row { band: if i == self.sel { 2 } else { 0 }, spans });
         }
@@ -1077,7 +1344,7 @@ impl Browser {
             if !s.listing.description.trim().is_empty() { rows.push(Row { band: 0, spans: vec![(0, cut(&s.listing.description, 44), Named(2))] }); }
         }
         rows.push(Row { band: 0, spans: vec![(0, "Cross join  Square refresh  L1/R1 page".into(), Named(2))] });
-        host::Panel { columns: 46, rows }
+        host::Panel { columns: 46, rows, look: vec![] }
     }
 }
 

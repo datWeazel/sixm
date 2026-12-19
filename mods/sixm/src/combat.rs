@@ -1647,6 +1647,16 @@ fn set_health_keeps_the_cap_or_sets_nothing() {
     assert_eq!(capped_health(0, None), None);
 }
 
+#[test]
+fn a_killer_who_left_or_ourselves_is_no_one_for_our_scripts() {
+    let mut view = View { id: Some(1), ..View::default() };
+    view.players.insert(4, larp_net::PlayerInfo { id: 4, name: String::new(), key: String::new(), fluxer: None });
+    assert_eq!(killer_in_view(Some(4), &view), Some(4));
+    assert_eq!(killer_in_view(Some(9), &view), None, "left before the death was seen");
+    assert_eq!(killer_in_view(Some(1), &view), None, "ourselves");
+    assert_eq!(killer_in_view(None, &view), None);
+}
+
 /// The game and the server, as the tick's life step uses them.
 trait LifeIo {
     /// Where we lie and which way we face.
@@ -1660,6 +1670,13 @@ struct TickLife<'a> {
     m: &'a Mod,
     player: Guid,
     client: &'a Client,
+    view: &'a View,
+}
+
+/// The killer our own scripts are told of: a player still in view and not
+/// us, as the server keeps it. One who left since the hit is no one.
+fn killer_in_view(killer: Option<u32>, view: &View) -> Option<u32> {
+    killer.filter(|k| Some(*k) != view.id && view.players.contains_key(k))
 }
 
 impl LifeIo for TickLife<'_> {
@@ -1669,9 +1686,12 @@ impl LifeIo for TickLife<'_> {
     }
     fn died(&mut self, killer: Option<u32>, weapon: u64) {
         self.client.died(killer, weapon);
+        let pos = game::coords(self.m, self.player).map(|at| [at.x, at.y, at.z]);
+        crate::resources::own_died(killer_in_view(killer, self.view), weapon, pos);
     }
     fn respawned(&mut self) {
         self.client.respawned();
+        crate::resources::own_respawned();
     }
     fn log(&mut self, line: &str) {
         self.m.log(line);
@@ -1771,7 +1791,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     let impacts = c.hits_taken;
     let health_loss = c.health_trace.sample(Instant::now(), player, hp, impacts);
     let LifeStep { was_dead, killed, game_back, resurrect } =
-        life_step(&mut c, life, story, Instant::now(), &mut TickLife { m, player, client });
+        life_step(&mut c, life, story, Instant::now(), &mut TickLife { m, player, client, view });
     let mut notify = false;
     if let Some((at, heading)) = resurrect {
         drop(c);
@@ -1785,6 +1805,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
         if back {
             c.dead = None;
             client.respawned();
+            crate::resources::own_respawned();
             notify = true;
         } else {
             // Try again in a while.

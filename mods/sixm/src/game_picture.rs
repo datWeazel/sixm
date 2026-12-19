@@ -184,6 +184,12 @@ fn checks(base: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether the game's picture store is built and as expected, so a picture
+/// put now goes in (and isn't refused for being too early).
+pub(crate) fn store_built() -> bool {
+    crate::pool::title().is_some_and(|base| checks(base).is_ok())
+}
+
 /// The texture description the game reads (14 of its 16 bytes).
 #[repr(C)]
 struct Desc {
@@ -267,6 +273,22 @@ fn insert(base: usize, key: u64, hash: u32, width: u32, height: u32, pixels: &[u
         }
     }
     Ok(true)
+}
+
+/// A picture drawn here, not a resource's, into the store now: its key and its
+/// texture's hash. For the map's icons, which need none of the detours below.
+/// On the script's thread.
+pub(crate) fn put(name: &str, width: u32, height: u32, pixels: &[u8]) -> Result<(u64, u32), String> {
+    if width == 0 || height == 0 || width > MOST_SIDE || height > MOST_SIDE || pixels.len() != (width * height * 4) as usize {
+        return Err("a picture's pixels and size do not agree".into());
+    }
+    let base = crate::pool::title().ok_or("no title")?;
+    checks(base)?;
+    let (key, hash) = (key_for(name), crate::game_text::joaat(name));
+    match crate::game_home::ui_locked(|base| insert(base, key, hash, width, height, pixels)) {
+        Some(made) => made.map(|_| (key, hash)),
+        None => Err("the UI lock faulted".into()),
+    }
 }
 
 /// Each frame: queued pictures into the store.

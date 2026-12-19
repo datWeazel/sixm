@@ -3,7 +3,13 @@ use super::*;
 use std::{fs::{File,OpenOptions},io::Write, sync::atomic::{AtomicBool,AtomicU64,Ordering::Relaxed}};
 use quinn::Connection;
 
+#[cfg(windows)]
 const LIMIT:u64=20_000_000_000;
+// M15b75, the PS5 bridge (sounds alone): what `prepare` always sets aside, and 192 MB of files.
+#[cfg(not(windows))]
+const LIMIT:u64=2*MAX+(192<<20);
+/// What a client that takes sounds alone says of a server whose required files are more than that.
+pub const NOT_OURS:&str="server files: needs more than sounds";
 const SPARE:u64=256_000_000;
 
 #[cfg(windows)]
@@ -22,7 +28,7 @@ fn free(root:&Path)->io::Result<u64> {
     Ok(bytes)
 }
 #[cfg(not(windows))]
-fn free(_: &Path)->io::Result<u64> { Err(io::Error::other("Windows cache only")) }
+fn free(_: &Path)->io::Result<u64> { Ok(u64::MAX) } // not asked: LIMIT keeps the cache small
 
 fn space(available:u64,needed:u64)->io::Result<()> {
     if available.saturating_sub(SPARE)<needed { return Err(io::Error::other("not enough free space")); }
@@ -184,6 +190,8 @@ struct State {
 
 pub struct Downloads {
     root:PathBuf,
+    /// M15b75: takes sounds alone, up to this many bytes, without asking (the PS5 bridge).
+    sounds:Option<u64>,
     state:Mutex<State>,
     staged:Mutex<Vec<Staged>>,
     stop:AtomicBool,
@@ -192,7 +200,13 @@ pub struct Downloads {
 }
 impl Downloads {
     pub fn new(root:PathBuf)->Arc<Self> {
-        Arc::new(Self {root,state:Mutex::default(),staged:Mutex::default(),stop:AtomicBool::new(false),
+        Self::with(root,None)
+    }
+    /// M15b75: for a client that plays sounds and nothing else: at most `most` bytes of them, its player asked beforehand.
+    pub fn sounds(root:PathBuf,most:u64)->Arc<Self> { Self::with(root,Some(most)) }
+    fn takes(&self,r:&Row)->bool { self.sounds.is_none() || kind(&r.path)==Some(Kind::Sound) }
+    fn with(root:PathBuf,sounds:Option<u64>)->Arc<Self> {
+        Arc::new(Self {root,sounds,state:Mutex::default(),staged:Mutex::default(),stop:AtomicBool::new(false),
             received:AtomicU64::new(0),reused:AtomicU64::new(0)})
     }
     pub fn cancel(&self) { self.stop.store(true,Relaxed); }
@@ -279,7 +293,8 @@ impl Downloads {
         let dest=self.root.join(&r.hash);
         if verify(&dest,r,&self.stop)? {
             // Touch a verified cache hit. No server-provided timestamp.
-            File::options().write(true).open(dest.clone())?.set_modified(SystemTime::now())?;
+            let touched=File::options().write(true).open(dest.clone())?.set_modified(SystemTime::now());
+            if cfg!(windows) {touched?;} // elsewhere only the order files are let go in
             self.reused.fetch_add(r.size,Relaxed);
             check_file(&r.path,&dest)?;
             return Ok(());
@@ -317,17 +332,18 @@ impl Downloads {
 
     async fn transfer(self:Arc<Self>,conn:Connection,rows:Vec<Row>,required:bool)->io::Result<()> {
         let root=self.root.clone();
+        let me=self.clone();
         let (held,rows)=tokio::task::spawn_blocking(move || {
             // During admission only budget mandatory files. Optional work must
             // neither consume required space nor evict verified mandatory hits.
-            let wanted=rows.iter().filter(|r|!required || r.required).cloned().collect::<Vec<_>>();
+            let wanted=rows.iter().filter(|r|me.takes(r) && (!required || r.required)).cloned().collect::<Vec<_>>();
             prepare(&root,&wanted).map(|h|(Arc::new(h),rows))
         })
             .await.map_err(io::Error::other)??;
         let mut seen=BTreeSet::new();
         let mut jobs=tokio::task::JoinSet::<io::Result<()>>::new();
         for (i,r) in rows.into_iter().enumerate() {
-            if r.required!=required || !seen.insert(r.hash.clone()) {continue;}
+            if r.required!=required || !self.takes(&r) || !seen.insert(r.hash.clone()) {continue;}
             if jobs.len()>=2 {jobs.join_next().await.unwrap().map_err(io::Error::other)??;}
             if self.stop.load(Relaxed) {return Err(io::Error::other("cancelled"));}
             let (d,c,guard)=(self.clone(),conn.clone(),held.clone());
@@ -352,7 +368,7 @@ impl Downloads {
             s.approved=false;
             s.activity=Some((Instant::now(),0));
         }
-        if !GRANTS.lock().unwrap().contains(&token) {
+        if self.sounds.is_none() && !GRANTS.lock().unwrap().contains(&token) {
             let asked=Instant::now();
             {
                 let mut s=self.state.lock().unwrap();
@@ -374,11 +390,11 @@ impl Downloads {
         {
             let mut s=self.state.lock().unwrap();
             s.activity=Some((Instant::now(),0));
-            s.total=rows.iter().filter(|r|r.required==required).map(|r|(&r.hash,r.size)).collect::<BTreeMap<_,_>>().values().copied().sum();
+            s.total=rows.iter().filter(|r|r.required==required && self.takes(r)).map(|r|(&r.hash,r.size)).collect::<BTreeMap<_,_>>().values().copied().sum();
             s.start=Some(Instant::now());
             s.changed=true;
         }
-        let mine:Vec<Row>=rows.iter().filter(|r|r.required==required).cloned().collect();
+        let mine:Vec<Row>=rows.iter().filter(|r|r.required==required && self.takes(r)).cloned().collect();
         if let Err(e)=self.clone().transfer(conn,rows,required).await {
             self.cancel();
             self.done(format!("Download stopped: {e}"));
@@ -404,6 +420,17 @@ impl Downloads {
         let rows:Vec<Row>=serde_json::from_str(&json).map_err(|_|refuse())?;
         let total=validate(&rows).map_err(|_|refuse())?;
         let required=rows.iter().any(|r|r.required);
+        let mut optional_fits=true;
+        if let Some(most)=self.sounds {
+            // Never says yes to files it doesn't take.
+            if rows.iter().any(|r|r.required && !self.takes(r)) {return Err(Error::Refused(NOT_OURS.into()));}
+            // The required sounds alone decide the join; optional ones come only with the budget they leave.
+            let bytes=|req:bool| rows.iter().filter(|r|r.required==req && self.takes(r)).map(|r|(&r.hash,r.size))
+                .collect::<BTreeMap<_,_>>().values().copied().sum::<u64>();
+            let need=bytes(true);
+            if need>most {return Err(Error::Refused(NOT_OURS.into()));}
+            optional_fits=need.saturating_add(bytes(false))<=most;
+        }
         let cert=conn.peer_identity().and_then(|v|v.downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>().ok())
             .ok_or_else(refuse)?;
         let peer=tls::fingerprint(cert.first().ok_or_else(refuse)?.as_ref());
@@ -413,7 +440,11 @@ impl Downloads {
             self.clone().run(conn.clone(),rows.clone(),token("required"),total,true).await?;
             send.write_all(&[1]).await.map_err(|e|Error::Io(e.to_string()))?;
         }
-        if !rows.iter().any(|r| !r.required) {return Ok(None);}
+        if !rows.iter().any(|r| !r.required && self.takes(r)) {return Ok(None);}
+        if !optional_fits {
+            self.done("This server's optional sounds are too big: not downloaded.".into());
+            return Ok(None);
+        }
         let action=self.run(conn.clone(),rows,token("optional"),total,false);
         Ok(Some(Serving(tokio::spawn(async move {let _=action.await;}))))
     }

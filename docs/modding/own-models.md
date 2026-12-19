@@ -91,8 +91,11 @@ A model file is the list entry from step 2 plus your shape, as JSON:
 ```
 
 - `corners` holds each corner's position and unit normal. `low`/`high` is the stock part's box (from `models watch`); corners may go outside it (the part then goes in grown). `faces` lists
-  three corner numbers per triangle.
-- Limits: up to 16 files and 16 MiB per resource (games from before this get the resource without its models when they are over 8 files or 2 MiB; its scripts and pages still run, and so do its maps unless they place models by name, which would show the donors), and 64 parts per file. A part can have more
+  three corner numbers per triangle, clockwise seen from outside (the game's front-face order).
+  Counter-clockwise faces disappear when viewed from outside, so the model looks inside out.
+  The server warns once per closed part with the wrong winding, but never changes or refuses
+  it for winding alone. Open surfaces such as a wall are not checked.
+- Limits: up to 4096 model files, 4096 emitted parts and 20 MiB of model JSON per resource (clients without the larger-pack feature refuse a resource above 16 model files, 64 emitted parts or 16 MiB and get a notice to update), and 64 parts per file. A part can have more
   corners and triangles than the stock part when it goes in grown (see above).
 - The server checks every file before the resource starts, and every player's game checks it
   again.
@@ -164,7 +167,9 @@ add). Start the resource: the server puts the model on a donor and every player 
   `--keep-origin` keeps the file's own.
 - Polygons become triangles, concave ones too; one that crosses itself is left out and the tool
   says which lines. Normals the file lacks are worked out from the faces; edges sharper
-  than 60 degrees stay sharp. `--flip` reverses every face if the prop shows inside out.
+  than 60 degrees stay sharp. The converter reverses ordinary counter-clockwise OBJ faces
+  into the game's clockwise order. Use `--flip` only for an already-clockwise OBJ, to keep
+  its file order.
 - A shape over what one part holds (65,535 corners or triangles) is simplified until it fits,
   and the tool says so. Keep the source lighter for a better result.
 - `--name` sets the model's name (default: the file's name, in `a-z`, `0-9` and `_`).
@@ -220,3 +225,31 @@ something people can walk through.
 
 All of this was tested together in the game: placed kiosks with the server's shape on them, next to
 hides of stock parts.
+
+## Pictures on named models
+
+For a named model, put your own PNG beside the model and give it a
+part field such as `"picture": "tile.png"` (or use a model-level
+default). Use one image per keyed drawable across its detail levels.
+Each pictured corner is `[x,y,z,nx,ny,nz,u,v]`. UVs wrap freely within the
+supported authoring range of -64 to +64. Both client UV planes use
+signed 16-bit coordinates with 8192 per unit; U is the low word and V
+is the high word, without a vertical flip. The converter shifts each
+triangle by whole repeats and only splits it where an axis spans more
+than four units. Shared corners with different shifts and any split
+seams count against the existing corner, face and cluster limits. PNG sides must be powers of two from 16 to
+2048; animated PNGs are refused. A changed picture or UV layout makes
+a new model key.
+
+Older clients receive or keep the ordinary untextured geometry.
+A checked runner/build mismatch leaves the diffuse slot unchanged.
+`mod sixm models status` reports created pictures, uploaded bytes,
+view bindings and refusals, plus the process-store generation and whether it was
+created or adopted. A DLL reload keeps verified views and their allocation charges.
+If the process store cannot be opened or its layout differs, no new pictures are
+made; restart the game to change pictures. An unknown existing view is not overwritten.
+
+One mip with sRGB RGBA8 is the default for colour art. The developer
+environment variable `SIXM_OWN_TEXTURE_MODE` supports `rgba8`,
+`srgb-mips` and `rgba8-mips` for comparison. The mip-chain variants
+are experimental and off by default.

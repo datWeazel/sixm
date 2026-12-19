@@ -132,6 +132,8 @@ Start with [architecture](architecture.md) for the runtime path. Paths below are
 - `fivem.rs`: Compatibility script queries.
 - `game_input.rs`: Game input capture.
 - `keys.rs`: Local binding storage and handling.
+- `map_numbers.rs`: `map.numbers`: numbers as icons on the game's own map, fewer the further it is zoomed out.
+- `map_zoom.rs`: How far the game's big map is zoomed.
 - `menu.rs`: Welcome and server browser logic.
 - `model_swap.rs`: Remote character model transitions.
 - `native_guards.rs`: Build-specific native guards.

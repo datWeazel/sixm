@@ -58,6 +58,12 @@ pub(super) fn loading() -> Option<(u8, u32)> {
     (v != NONE).then(|| ((v >> 24) as u8, v & 0x3F_FFFF))
 }
 
+/// Tests: this thread places `slot` (or nothing) from now on, as a hooked place would.
+#[cfg(test)]
+pub(super) fn set_loading(slot: Option<(u8, u32)>) {
+    LOADING.with(|l| l.set(slot.map_or(NONE, |(kind, at)| u32::from(kind) << 24 | (at & 0x3F_FFFF))));
+}
+
 type Place = extern "system" fn(usize, u32, usize) -> usize;
 
 fn run(i: usize, store: usize, slot: u32, resource: usize) -> usize {

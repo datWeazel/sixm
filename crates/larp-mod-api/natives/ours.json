@@ -1603,7 +1603,7 @@
      "name": "p8"
     }
    ],
-   "comment": "title+0x4A87F20, descriptor reader +0x192DA80. THE WORKING WAY TO ARM A PED. Live 2026-12-08: an NPC given the pistol had it (HAS_PED_GOT_WEAPON) and held it after SET_CURRENT_PED_WEAPON. The 48-byte descriptor as 32-bit fields: [4] weapon hash, [5] a collection hash instead, [6] ammo mode (1: [7] is the count), [7] ammo, [10] equip mode. Asynchronous. All fields but the weapon zero gives 119 of the 168 table weapons; asking for ammo fails for weapons that take none."
+   "comment": "title+0x4A87F20, descriptor reader +0x192DA80. THE WORKING WAY TO ARM A PED. Live 2026-12-08: an NPC given the pistol had it (HAS_PED_GOT_WEAPON) and held it after SET_CURRENT_PED_WEAPON. The 48-byte descriptor as 32-bit fields: [4] weapon hash, [5] a collection hash instead, [6] ammo mode (1: [7] is the count), [7] ammo, [10] equip mode. Asynchronous. All fields but the weapon zero gives 119 of the 168 table weapons; asking for ammo fails for weapons that take none. p8 is the type of the result object it makes (hidden type arg): pass 0x80000004 (ID_BOX), never 0. With 0 the title's script garbage collector steps into the object and faults where the word there is not zero (PS5, game+0x2c070e4, 2026-12-18); 0x80000004 held through 256 checked gives."
   }
  ],
  "NETWORK": [

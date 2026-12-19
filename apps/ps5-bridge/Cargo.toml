@@ -14,7 +14,7 @@ libc = "0.2"
 mlua = { version = "0.12.3", features = ["luau", "serialize"] }
 serde_json = "1.0.145"
 cpal = { version = "=0.17.3", optional = true }
-opus-pure = { version = "=0.2.4", optional = true }
+opus-pure = "=0.2.4"
 nnnoiseless = { version = "=0.5.2", default-features = false, optional = true }
 # PS5 payload build only: FreeBSD 11 glue for Rust's std and tokio (neokuze/ps5-rust, GPL-3.0-or-later)
 ps5-std-rt = { path = "ps5/vendor/ps5-std-rt", optional = true }
@@ -23,7 +23,7 @@ ps5-std-rt = { path = "ps5/vendor/ps5-std-rt", optional = true }
 # No voice by default: the PS5 build has none, and on Linux it needs ALSA's headers.
 default = []
 # A laptop running the bridge: its microphone and speakers (cpal).
-voice = ["dep:cpal", "dep:opus-pure", "dep:nnnoiseless"]
+voice = ["dep:cpal", "dep:nnnoiseless"]
 # Runs on the PS5 itself as a payload: settings from /data/sixm-bridge/args.txt,
 # log to a file, game link over the console's own address.
 ps5 = ["dep:ps5-std-rt"]
@@ -34,4 +34,7 @@ sim-ps5-unwind = []
 # SXB1 (MIC / SPEAK); this side is the laptop bridge's voice pipeline (Opus, noise suppression, mixing) unchanged.
 ps5-voice = ["ps5", "voice-link"]
 # That voice over SXB1 without the PS5 runtime: for testing it on a computer with a fake console.
-voice-link = ["dep:opus-pure", "dep:nnnoiseless"]
+voice-link = ["dep:nnnoiseless"]
+# One ELF: the bridge carries the game side (LeonidaLoader.elf built from apps/ps5-bridge/game, its path in
+# SIXM_GAME_SIDE_ELF at build time) and sends it to the ELF loader at start. See src/game_side.rs.
+game-side = []

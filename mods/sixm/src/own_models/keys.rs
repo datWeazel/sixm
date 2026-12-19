@@ -119,6 +119,17 @@ fn bind(route: &super::swaps::SlotRoute, slot: (u8, u32)) -> Result<(), String> 
     route.set(slot).map_err(|_| "the shape route was already bound".into())
 }
 
+/// Load from our published, currently resolved drawable slot. No fragment
+/// or unknown key participates in the private shader-layout contract.
+pub(super) fn owned_drawable(base: usize, (kind, slot): (u8, u32)) -> Option<usize> {
+    if kind != 2 { return None; }
+    let store = base.checked_add(DRAWABLE_STORE)?;
+    if slot >= at::<u32>(store + 0x44).ok()? { return None; }
+    let table = at::<usize>(store + 0x38).ok()?;
+    let d = at::<usize>(table.checked_add(slot as usize * 8)?).ok()?;
+    (d > 0x10000 && d.is_multiple_of(8) && d.checked_add(0x8c8).is_some()).then_some(d)
+}
+
 /// The keys made this session.
 pub(super) fn made() -> usize {
     MADE.lock()
@@ -199,8 +210,9 @@ fn region_named(what: &str, base: usize, count: usize, stride: usize, align: usi
     if base <= 0x1_0000
         || base % align != 0
         || base.checked_add(len).is_none()
-        || !super::hook::writable_data(base, len)
+        || !super::hook::writable_key_data(base, len)
     {
+        super::hook::forget_key_regions();
         return Err(format!("the {what} at {base:#x} ({count} x {stride} bytes) is not a fully writable range"));
     }
     Ok(())
@@ -385,7 +397,7 @@ impl MapPlan {
         row[..8].copy_from_slice(&key.to_le_bytes());
         row[8..12].copy_from_slice(&file.to_le_bytes());
         all.splice(i * 16..i * 16, row);
-        let room = if n < room && entries & 7 == 0 && super::hook::writable_data(entries, all.len())
+        let room = if n < room && entries & 7 == 0 && super::hook::writable_key_data(entries, all.len())
         {
             None
         } else {

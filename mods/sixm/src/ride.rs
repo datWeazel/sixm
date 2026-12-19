@@ -1,7 +1,14 @@
 // Portions ported from GotTwoApples (https://github.com/TideOPL/GotTwoApples), mp/src/sync/vehicles.rs & crates/gottwoapples-game/src/vehicle/spawn.rs, by TideOPL, GPL-3.0-or-later.
+// The enter assist (the game's enter control, F / Y, at a car another player drives) is ported from GotTwoApples' passenger entry assist in mp/src/sync/vehicles.rs, by TideOPL, GPL-3.0-or-later, including its first-press direct warp.
 
 //! The ride key (H, or pad RB + d-pad right): into a passenger seat of the
 //! nearest car that is another player's here.
+//!
+//! The game's own enter control (F / Y) at a car another player drives
+//! takes the same path ([`enter_pressed`]), and so does the game's own enter
+//! task heading for that driver's seat ([`guard_enter_task`]): the game's
+//! player enter goes for the wheel and pulls the driver out (#663, #675),
+//! whatever group their copy is in. Any other car is left to the game.
 //!
 //! Protects actively-driven remote vehicles against carjacking via
 //! `SET_VEHICLE_EXCLUSIVE_DRIVER` (`CVehicleSeatManager::SetExclusiveDriver`)
@@ -525,6 +532,10 @@ struct RideState {
     ambient_exits: HashMap<Guid, Instant>,
     pending: Option<PendingWarp>,
     last_press: Option<(Guid, Instant)>,
+    /// The car the enter assist last seated us at, and when (bounces).
+    last_enter: Option<(Guid, Instant)>,
+    /// The car the enter-task guard last seated us at, and when.
+    last_guard: Option<(Guid, Instant)>,
     last_passenger: Option<(Guid, i8, Instant)>,
     last_rescue: Option<Instant>,
     exclusive: ExclusiveDrivers,
@@ -690,6 +701,8 @@ pub(crate) fn clear_pending() {
     let mut s = ride_state();
     s.pending = None;
     s.last_press = None;
+    s.last_enter = None;
+    s.last_guard = None;
     s.last_passenger = None;
     s.last_rescue = None;
     s.dispute = Dispute::default();
@@ -709,6 +722,8 @@ fn reset_in_mode(m: &Mod, free: bool) {
         let mut s = ride_state();
         s.pending = None;
         s.last_press = None;
+        s.last_enter = None;
+        s.last_guard = None;
         s.last_passenger = None;
         s.last_rescue = None;
         s.dispute = Dispute::default();
@@ -737,22 +752,34 @@ pub(crate) fn is_remotely_driven(m: &Mod, view: &View, veh: Guid, object_id: Opt
     if world::ped_in_seat(m, veh, -1).is_some_and(|drv| Some(drv) != me) {
         return true;
     }
-    if let Some(oid) = object_id
-        && oid != 0
-    {
-        let remote_driver = view.states.iter().any(|(&pid, (st, seen))| {
-            Some(pid) != view.id
-                && view.players.contains_key(&pid)
-                && seen.elapsed() <= EXCL_TIMEOUT
+    state_says_driving(view, object_id)
+}
+
+/// Whether a fresh state of another player names them the driver of shared
+/// object `object_id`.
+fn state_says_driving(view: &View, object_id: Option<u32>) -> bool {
+    let Some(oid) = object_id.filter(|&id| id != 0) else { return false };
+    view.states.iter().any(|(&pid, (st, seen))| {
+        Some(pid) != view.id
+            && view.players.contains_key(&pid)
+            && seen.elapsed() <= EXCL_TIMEOUT
+            && st.flags & flags::IN_VEHICLE != 0
+            && (st.flags & flags::DRIVER != 0 || st.seat == -1)
+            && st.seat_parent == oid
+    })
+}
+
+/// Whether player `owner` (not us) says they are at the wheel of their own
+/// private car, the only one their copy drives here.
+fn owner_says_driving(view: &View, owner: u32) -> bool {
+    Some(owner) != view.id
+        && view.players.contains_key(&owner)
+        && view.states.get(&owner).is_some_and(|(st, seen)| {
+            seen.elapsed() <= EXCL_TIMEOUT
+                && st.seat_parent == 0
                 && st.flags & flags::IN_VEHICLE != 0
                 && (st.flags & flags::DRIVER != 0 || st.seat == -1)
-                && st.seat_parent == oid
-        });
-        if remote_driver {
-            return true;
-        }
-    }
-    false
+        })
 }
 
 fn active_remote_candidates(m: &Mod, view: &View, me: Option<Guid>) -> Vec<RemoteCandidate> {
@@ -1328,6 +1355,10 @@ pub fn tick(m: &Mod) {
     advance_pending_warp(m);
     release_entry_override(m);
     guard_driver_seat(m);
+    let now = Instant::now();
+    if let Some(me) = game::player_ped(m) {
+        guard_enter_task(m, me, now);
+    }
     // Asked for only while it can run: so its button is kept from the game
     // only then (`keys::kept_from_game`).
     if !crate::resources::holding_input() && keys::pressed(m, keys::Action::Ride) {
@@ -1335,7 +1366,181 @@ pub fn tick(m: &Mod) {
             Ok(done) => crate::ui::notify(&m, &done, 2000),
             Err(e) => crate::ui::notify(&m, &e, 3000),
         }
+    } else if game_enter_pressed(m)
+        && let Some(Err(e)) = enter_pressed(m, now)
+    {
+        crate::ui::notify(&m, &e, 3000);
     }
+}
+
+/// The game's enter control, `INPUT_ENTER` (keyboard F, pad Y), the action
+/// the game itself enters a vehicle on.
+const INPUT_ENTER: u32 = 0xCEFD_9220;
+
+/// How long after the guard seated us at a car it only ends the game's
+/// enter task there again, not seating us once more.
+pub const GUARD_COOLDOWN: Duration = Duration::from_millis(250);
+
+/// What a press of the game's enter control (F / Y) on foot, or the game's
+/// own enter task, does at a car.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnterAssist {
+    /// The game's: no player's car nearest in reach, or nobody else's player
+    /// at its wheel (an empty car, a parked copy, an NPC's car, our own).
+    Game,
+    /// The same car again within [`DOUBLE_PRESS_MIN_GAP`] (a key or pad
+    /// bounce): nothing new is done.
+    Bounce,
+    /// Another player drives it: a free passenger seat by the direct warp,
+    /// never the game's walk to the driver's door, which pulls them out.
+    Seat,
+}
+
+/// [`EnterAssist`] at `now` for `target` (the nearest player's car in reach,
+/// and whether another player is at its wheel), with `prev` the car and time
+/// the assist last seated us at.
+pub(crate) fn decide_enter(target: Option<(Guid, bool)>, prev: Option<(Guid, Instant)>, now: Instant) -> EnterAssist {
+    let Some((car, true)) = target else { return EnterAssist::Game };
+    if prev.is_some_and(|(c, at)| c == car && now.saturating_duration_since(at) < DOUBLE_PRESS_MIN_GAP) {
+        return EnterAssist::Bounce;
+    }
+    EnterAssist::Seat
+}
+
+/// Whether the game's own enter task is going for a driver's seat: getting
+/// in, for seat -1 or pulling someone out. Unread answers are not.
+pub(crate) fn task_for_wheel(getting_in: Option<bool>, seat: Option<i32>, jacking: Option<bool>) -> bool {
+    getting_in == Some(true) && (seat == Some(-1) || jacking == Some(true))
+}
+
+/// Whether the guard may seat us at `car` again (else it only ends the task).
+pub(crate) fn guard_due(last: Option<(Guid, Instant)>, car: Guid, now: Instant) -> bool {
+    last.is_none_or(|(c, at)| c != car || now.saturating_duration_since(at) >= GUARD_COOLDOWN)
+}
+
+/// Which sign says another player (not an NPC, not us) is at a car's wheel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Driven {
+    /// A live exclusive-driver entry: only players' copies get one.
+    Excl,
+    /// A player's copy in seat -1.
+    Copy,
+    /// The private car's owner says they drive it (their copy not seated yet).
+    Owner,
+    /// A fresh state of another player names them this shared car's driver.
+    State,
+}
+
+impl Driven {
+    const fn word(self) -> &'static str {
+        match self {
+            Driven::Excl => "excl",
+            Driven::Copy => "copy",
+            Driven::Owner => "owner",
+            Driven::State => "state",
+        }
+    }
+}
+
+/// The first sign that another player drives `car`, cheapest first.
+fn driven_by(m: &Mod, view: &View, me: Guid, car: Guid) -> Option<Driven> {
+    if is_vehicle_protected(m, car) {
+        return Some(Driven::Excl);
+    }
+    if world::ped_in_seat(m, car, -1).is_some_and(|d| d != me && puppets::player_of(d).is_some()) {
+        return Some(Driven::Copy);
+    }
+    let owner = puppets::player_vehicles().into_iter().find(|&(_, c)| c == car).map(|(o, _)| o);
+    if owner.is_some_and(|o| owner_says_driving(view, o)) {
+        return Some(Driven::Owner);
+    }
+    state_says_driving(view, objects::object_id_for_vehicle(car)).then_some(Driven::State)
+}
+
+/// Whether the game's enter control went down since the last tick while the
+/// game, not a FasterMP console, menu or page, takes input. The game's own
+/// action, so a rebind, a pad and a resource's `input.block` count as the
+/// game counts them.
+fn game_enter_pressed(m: &Mod) -> bool {
+    use larp_mod_api::script::pad;
+    if crate::resources::holding_input() || crate::console::is_open() || crate::menu::is_open()
+        || crate::nui::captures_game_input()
+    {
+        return false;
+    }
+    pad::is_control_just_pressed(m, crate::control_actions::PLAYER, INPUT_ENTER as i32) == Some(true)
+}
+
+/// Seats `me` beside the player at `car`'s wheel, through the ride key's own
+/// path, by the warp: the seat other players claim is skipped and a full car
+/// only has our enter task ended.
+fn seat_beside(m: &Mod, me: Guid, car: Guid, kind: flight::Kind) -> Result<String, String> {
+    world::end_tasks(m, me);
+    ride_in(m, me, car, kind, true)
+}
+
+fn enter_line(how: &str, car: Guid, dist: f32, driven: Option<Driven>, decision: EnterAssist, result: &Result<String, String>) -> String {
+    format!(
+        "ev=enter_assist how={how} car={} dist={dist:.1} driven={} decision={decision:?} ok={}",
+        objects::object_id_for_vehicle(car).map_or("-".into(), |id| id.to_string()),
+        driven.map_or("none", Driven::word),
+        u8::from(result.is_ok()),
+    )
+}
+
+/// A press of the game's enter control on foot: at the nearest player's car
+/// in reach (`nearest_player_car`, the ride key's choice), if another player
+/// drives it, a passenger seat for us before the game's enter AI goes for
+/// the driver's door. None: the press is the game's (or a bounce).
+fn enter_pressed(m: &Mod, now: Instant) -> Option<Result<String, String>> {
+    let me = game::player_ped(m)?;
+    if game::in_any_vehicle(m, me) != Some(false) || ride_state().exit.is_some() { return None; }
+    let view = net::view()?;
+    let (car, kind, _, dist) = nearest_player_car(m, me, &view).ok()?;
+    let driven = driven_by(m, &view, me, car);
+    let decision = decide_enter(Some((car, driven.is_some())), ride_state().last_enter, now);
+    if decision != EnterAssist::Seat { return None; }
+    ride_state().last_enter = Some((car, now));
+    let result = seat_beside(m, me, car, kind);
+    crate::stats::event(enter_line("press", car, dist, driven, decision, &result));
+    Some(result)
+}
+
+/// Every tick, press or none (our read of the control can miss a frame the
+/// game's own does not): while `me` is on foot getting into the driver's
+/// seat of a car another player drives, or pulling them out of it, the
+/// game's task is ended and we are seated beside them. One native a tick
+/// while not entering. Empty, NPC and our own undriven cars stay the game's.
+fn guard_enter_task(m: &Mod, me: Guid, now: Instant) -> Option<()> {
+    use larp_mod_api::{Args, natives as n};
+    let args = Args::new().guid(me);
+    let getting_in = m.call(n::IS_PED_GETTING_INTO_A_VEHICLE, &args).map(|r| r.bool());
+    if getting_in != Some(true) { return None; }
+    let seat = m.call(n::GET_SEAT_PED_IS_TRYING_TO_ENTER, &args).map(|r| r.int());
+    let jacking = m.call(n::IS_PED_JACKING, &args).map(|r| r.bool());
+    if !task_for_wheel(getting_in, seat, jacking) { return None; }
+    let view = net::view()?;
+    let named = m.call(n::GET_VEHICLE_PED_IS_ENTERING, &Args::new().guid(me).int(0))
+        .map(|r| r.guid()).filter(|g| g.is_some());
+    let (car, kind) = match named {
+        Some(car) => (car, flight::kind(m, world::model_of(m, car)?)),
+        None => nearest_player_car(m, me, &view).ok().map(|(c, k, _, _)| (c, k))?,
+    };
+    let driven = driven_by(m, &view, me, car)?;
+    if !guard_due(ride_state().last_guard, car, now) {
+        world::end_tasks(m, me);
+        return Some(());
+    }
+    {
+        let mut s = ride_state();
+        s.last_guard = Some((car, now));
+        // The press that started this task, read later this tick, is its bounce.
+        s.last_enter = Some((car, now));
+    }
+    let result = seat_beside(m, me, car, kind);
+    let dist = game::coords(m, me).zip(game::coords(m, car)).map_or(-1., |(a, b)| a.distance(b));
+    crate::stats::event(enter_line("task", car, dist, Some(driven), EnterAssist::Seat, &result));
+    Some(())
 }
 
 pub(crate) fn bounds(m: &Mod, model: u64) -> Option<([f32; 8], [f32; 8])> {
@@ -1365,7 +1570,19 @@ fn eligible_owner(local: Option<u32>, owner: u32, remote_driver: bool) -> bool {
 }
 
 fn beside(m: &Mod, me: Guid, view: &View) -> Result<(Guid, flight::Kind, bool), String> {
-    let here = game::coords(m, me).ok_or("player position unavailable")?;
+    nearest_player_car(m, me, view)
+        .map(|(car, kind, direct, _)| (car, kind, direct))
+        .map_err(|(reason, dist, len, message)| refused(reason, dist, len, message))
+}
+
+/// Why no player's car is in reach: reason, gap (m), length (m), message.
+type NotBeside = (&'static str, f32, f32, &'static str);
+
+/// The nearest vehicle in reach if it is a player's (`beside`), with its
+/// kind, whether only the warp seats us there, and its gap (m). Quiet: the
+/// enter assist asks on every press of the game's enter control.
+fn nearest_player_car(m: &Mod, me: Guid, view: &View) -> Result<(Guid, flight::Kind, bool, f32), NotBeside> {
+    let here = game::coords(m, me).ok_or(("no_position", -1., -1., "player position unavailable"))?;
     let mut eligible: Vec<_> = puppets::player_vehicles().into_iter().filter_map(|(pid, car)| {
         let (s, seen) = view.states.get(&pid)?;
         (Some(pid) != view.id && view.players.contains_key(&pid) && seen.elapsed() < EXCL_TIMEOUT
@@ -1401,17 +1618,17 @@ fn beside(m: &Mod, me: Guid, view: &View) -> Result<(Guid, flight::Kind, bool), 
         Some((dist, centre, g, model, len))
     }).min_by(|a,b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let Some((dist, centre, car, model, len)) = nearest else {
-        return Err(refused("no_copy", -1., -1., "no player vehicle here yet"));
+        return Err(("no_copy", -1., -1., "no player vehicle here yet"));
     };
     if !eligible.contains(&car) {
-        return Err(refused("not_player", dist, len, "this vehicle isn't a player's or isn't synced yet"));
+        return Err(("not_player", dist, len, "this vehicle isn't a player's or isn't synced yet"));
     }
     let kind = flight::kind(m, model);
     let long = kind == flight::Kind::Ground && len >= 7.;
     if !reachable(dist, centre, kind) {
-        return Err(refused("too_far", dist, len, if long { "too far from the bus" } else { "too far from the vehicle" }));
+        return Err(("too_far", dist, len, if long { "too far from the bus" } else { "too far from the vehicle" }));
     }
-    Ok((car, kind, long || dist == 0. || world::passenger_seats(m, car) > 5))
+    Ok((car, kind, long || dist == 0. || world::passenger_seats(m, car) > 5, dist))
 }
 
 /// `ride`.
@@ -1428,6 +1645,15 @@ pub fn get_in(m: &Mod) -> Result<String, String> {
         return Ok("exit requested".into());
     }
     let (car, kind, direct) = beside(m, me, &view)?;
+    let double_press = is_double_press(ride_state().last_press, car, Instant::now());
+    ride_in(m, me, car, kind, direct || double_press)
+}
+
+/// Into a free passenger seat of `car` (never seat -1; the seats other
+/// players claim are skipped, `seat_result`): a climb-in where it works, the
+/// direct warp where it does not or with `warp`, verified over the next
+/// ticks with the driver's-seat rescue. A full car is left as it was.
+fn ride_in(m: &Mod, me: Guid, car: Guid, kind: flight::Kind, warp: bool) -> Result<String, String> {
     let (seat, driver) = claim_seat(m, me, car).map_err(|(reason, message)| {
         // A climb-in from an earlier press must not go on to the driver's door.
         if world::ped_in_seat(m, car, -1).is_some_and(|d| d != me) {
@@ -1440,9 +1666,8 @@ pub fn get_in(m: &Mod) -> Result<String, String> {
         is_story_protagonist(world::model_of(m, d).unwrap_or(0))
     });
     let now = Instant::now();
-    let double_press = is_double_press(ride_state().last_press, car, now);
 
-    match decide_entry_mode(local_story, driver_story, kind, direct || double_press) {
+    match decide_entry_mode(local_story, driver_story, kind, warp) {
         EntryMode::DirectWarp => {
             ride_state().last_press = None;
             let ok = warp_passenger(m, me, car, seat, driver);
@@ -2907,5 +3132,123 @@ mod tests {
                 .expect("exclusive driver");
             assert!(found < liked && found < excl);
         });
+    }
+
+    #[test]
+    fn enter_seats_us_beside_a_player_driver_only() {
+        let car = Guid { low: 1, high: 2 };
+        let other = Guid { low: 3, high: 2 };
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        // No player's car in reach, or nobody else's player at its wheel: the game's.
+        assert_eq!(decide_enter(None, None, t0), EnterAssist::Game);
+        assert_eq!(decide_enter(Some((car, false)), None, t0), EnterAssist::Game);
+        assert_eq!(decide_enter(Some((car, false)), Some((car, t0)), at(10)), EnterAssist::Game);
+        // Another player drives it: a passenger seat on the first press.
+        assert_eq!(decide_enter(Some((car, true)), None, t0), EnterAssist::Seat);
+        // A bounce of the same press does nothing new; a later press, or another car, does.
+        assert_eq!(decide_enter(Some((car, true)), Some((car, t0)), at(150)), EnterAssist::Bounce);
+        assert_eq!(decide_enter(Some((car, true)), Some((car, t0)), at(200)), EnterAssist::Seat);
+        assert_eq!(decide_enter(Some((car, true)), Some((other, t0)), at(10)), EnterAssist::Seat);
+    }
+
+    #[test]
+    fn task_guard_acts_only_on_the_wheel_and_cools_down() {
+        // The game's enter going for seat -1, or a jack: ours.
+        assert!(task_for_wheel(Some(true), Some(-1), Some(false)));
+        assert!(task_for_wheel(Some(true), Some(0), Some(true)));
+        assert!(task_for_wheel(Some(true), None, Some(true)));
+        // A passenger seat (the ride key's climb-in), any seat, unread or not entering: the game's.
+        assert!(!task_for_wheel(Some(true), Some(0), Some(false)));
+        assert!(!task_for_wheel(Some(true), Some(-2), None));
+        assert!(!task_for_wheel(Some(true), None, None));
+        assert!(!task_for_wheel(Some(false), Some(-1), Some(true)));
+        assert!(!task_for_wheel(None, Some(-1), Some(true)));
+
+        let car = Guid { low: 1, high: 2 };
+        let other = Guid { low: 3, high: 2 };
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        assert!(guard_due(None, car, t0));
+        assert!(!guard_due(Some((car, t0)), car, at(100)), "within the cooldown only the task ends");
+        assert!(guard_due(Some((car, t0)), car, at(250)));
+        assert!(guard_due(Some((other, t0)), car, at(1)));
+    }
+
+    #[test]
+    fn only_another_players_fresh_driving_state_names_a_driver() {
+        use larp_net::{PlayerInfo, PlayerState};
+        let now = Instant::now();
+        let mut view = View { id: Some(1), ..View::default() };
+        for id in [1, 2] {
+            view.players.insert(id, PlayerInfo { id, name: String::new(), key: String::new(), fluxer: None });
+        }
+        let driving = PlayerState {
+            flags: flags::IN_VEHICLE | flags::DRIVER, seat: -1, seat_parent: 77, ..PlayerState::default()
+        };
+        view.states.insert(2, (driving, now));
+        assert!(state_says_driving(&view, Some(77)));
+        assert!(!state_says_driving(&view, Some(78)), "another shared car");
+        assert!(!state_says_driving(&view, Some(0)) && !state_says_driving(&view, None));
+        assert!(!owner_says_driving(&view, 2), "a shared car is not their private one");
+        let rider = PlayerState { flags: flags::IN_VEHICLE, seat: 0, ..driving };
+        view.states.insert(2, (rider, now));
+        assert!(!state_says_driving(&view, Some(77)), "a passenger");
+        // Their own private car.
+        let private = PlayerState { seat_parent: 0, ..driving };
+        view.states.insert(2, (private, now));
+        assert!(owner_says_driving(&view, 2));
+        assert!(!owner_says_driving(&view, 1) && !owner_says_driving(&view, 3));
+        if let Some(old) = now.checked_sub(EXCL_TIMEOUT + Duration::from_secs(1)) {
+            view.states.insert(2, (driving, old));
+            assert!(!state_says_driving(&view, Some(77)), "stale");
+        }
+        // Ourselves, or someone who left.
+        view.states.clear();
+        view.states.insert(1, (driving, now));
+        assert!(!state_says_driving(&view, Some(77)));
+        view.states.insert(2, (driving, now));
+        view.players.remove(&2);
+        assert!(!state_says_driving(&view, Some(77)));
+    }
+
+    #[test]
+    fn enter_assist_takes_a_free_passenger_seat_never_the_wheel() {
+        let _guard = RIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let m = Mod::new(&MOCK_API, "ride-enter-test").unwrap();
+        reset_in_mode(&m, true);
+        let me = Guid { low: 10, high: 1 };
+        let friend = Guid { low: 20, high: 1 };
+        let car = Guid { low: 70, high: 2 };
+        let seated = |s: i32| MOCK.with_borrow(|h| h.calls.iter().any(|(c, a)| *c == n::SET_PED_INTO_VEHICLE && a[4] as i32 == s));
+
+        // A player at the wheel, seat 0 taken: we get seat 1 by the warp, the driver stays.
+        MOCK.with_borrow_mut(|h| {
+            *h = MockHost::default();
+            h.passengers = Some(3);
+            h.player = Some(me);
+            h.occupants.insert(-1, friend);
+            h.occupants.insert(0, Guid { low: 100, high: 1 });
+        });
+        assert_eq!(seat_beside(&m, me, car, flight::Kind::Heli), Ok(String::from("riding along")));
+        assert!(seated(1) && !seated(-1));
+        assert_eq!(world::seat_of(&m, me, car), Some(1));
+        MOCK.with_borrow(|h| assert_eq!(h.occupants.get(&-1), Some(&friend)));
+        assert!(calls_of(n::CLEAR_PED_TASKS) >= 1);
+        assert_eq!(ride_state().pending, None);
+
+        // A full car: our enter task is ended, nobody is moved, the driver is left as it was.
+        MOCK.with_borrow_mut(|h| {
+            *h = MockHost::default();
+            h.passengers = Some(1);
+            h.player = Some(me);
+            h.occupants.insert(-1, friend);
+            h.occupants.insert(0, Guid { low: 100, high: 1 });
+        });
+        assert!(seat_beside(&m, me, car, flight::Kind::Ground).is_err());
+        assert!(!seated(-1) && !seated(0));
+        assert!(calls_of(n::CLEAR_PED_TASKS) >= 1);
+        assert_eq!(calls_of(n::SET_VEHICLE_EXCLUSIVE_DRIVER), 0);
+        reset_in_mode(&m, true);
     }
 }

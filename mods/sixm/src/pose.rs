@@ -839,11 +839,28 @@ fn encode(model: u64, print: u32, m: &Motion, worth: &[bool], most: usize) -> Ve
 #[derive(Default)]
 struct Sending {
     grapple: grapple::Sending,
+    /// The last pose sent, its clock not yet stamped in, for a move that
+    /// holds us ([`while_held`]).
+    kept: Option<(Kept, Instant)>,
     last: Option<Instant>,
     seq: u32,
     rigs: HashMap<u32, Motion>,
     bytes: Option<usize>,
 }
+
+/// A pose as sent: its bones before the clock is stamped in, and its clips,
+/// with the ped it was read from and the connection it went out on.
+#[derive(Clone, Default)]
+struct Kept {
+    bones: Vec<u8>,
+    clips: Vec<u8>,
+    me: Guid,
+    connection: u32,
+}
+
+/// How soon before a move began its kept pose must have been read to stand
+/// for the departure: within the gap after which a copy stops trusting one.
+const KEPT_BEFORE: Duration = Duration::from_millis(STALE_MS as u64);
 
 static SENDING: std::sync::LazyLock<std::sync::Mutex<Sending>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(Sending::default()));
@@ -938,6 +955,36 @@ fn player_body(view: &View, id: u32, at: Instant) -> Option<Guid> {
 }
 
 /// Every tick while connected: our pose out, others' onto their puppets.
+/// While a move holds us where we were and others are shown us there
+/// ([`crate::tp::departure`]), the pose from before it goes out again at
+/// the usual rate: the held body is frozen, so it is still the true one. Else
+/// their copy, hearing nothing, stands up where we lie until the move ends.
+pub(crate) fn while_held(client: &Client) {
+    if OFF.load(Ordering::Acquire) || crate::combat::dead() { return; }
+    let Some((began, me)) = crate::tp::departure() else { return };
+    let mut s = SENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let Some(kept) = again(&s, now, began, me, crate::net::connection()) else { return };
+    let mut packet = kept.bones;
+    playback::stamp(&mut packet, crate::net::sample_clock());
+    packet.extend_from_slice(&kept.clips);
+    s.bytes = Some(packet.len());
+    s.last = Some(now);
+    s.seq = crate::net::rising_seq(s.seq);
+    client.send_pose(s.seq, packet);
+}
+
+/// The kept pose, when one is due: the usual gap since the last send, and
+/// only the pose of this departure: read from `me` on this `connection`, just
+/// before the move `began` ([`KEPT_BEFORE`]). A pose from an earlier trip, a
+/// body since replaced or an earlier connection is never sent as this one.
+fn again(s: &Sending, now: Instant, began: Instant, me: Guid, connection: u32) -> Option<Kept> {
+    if s.last.is_some_and(|at| now.saturating_duration_since(at).as_millis() < EVERY_MS) { return None; }
+    let (kept, at) = s.kept.as_ref()?;
+    let this_departure = *at <= began && began.saturating_duration_since(*at) <= KEPT_BEFORE;
+    (this_departure && kept.me == me && kept.connection == connection).then(|| kept.clone())
+}
+
 pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
     crate::anim::tidy(m);
     if OFF.load(Ordering::Acquire) {
@@ -969,10 +1016,11 @@ pub fn tick(m: &Mod, me: Guid, client: &Client, view: &View) {
             let bones = bones_of(print, motion.previous.len());
             let mut packet = encode(model, print, motion, &bones.worth_sending(), larp_net::MAX_POSE - (16 * crate::anim::MOST + 3));
             if let Some(skeleton) = pool::with_skeleton(me, |s| s) { learning.insert(skeleton, bones); }
+            let bones_only = packet.clone();
             playback::stamp(&mut packet, crate::net::sample_clock());
-            if !clips.is_empty() {
-                packet.extend(crate::anim::encode(&clips));
-            }
+            let clip_bytes = if clips.is_empty() { Vec::new() } else { crate::anim::encode(&clips) };
+            packet.extend_from_slice(&clip_bytes);
+            s.kept = Some((Kept { bones: bones_only, clips: clip_bytes, me, connection: crate::net::connection() }, Instant::now()));
             s.bytes = Some(packet.len());
             s.last = Some(Instant::now());
             s.seq = crate::net::rising_seq(s.seq);
@@ -1241,6 +1289,45 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_held_move_sends_the_pose_from_before_it_again_at_the_usual_rate() {
+        let me = Guid::default();
+        let t0 = Instant::now();
+        let kept = Kept { bones: vec![1, 2, 3], clips: vec![9], me, connection: 1 };
+        let mut s = Sending { kept: Some((kept, t0)), ..Default::default() };
+        // A move begins just after that pose was read: due at once, as it was.
+        let began = t0 + Duration::from_millis(40);
+        let sent = again(&s, began, began, me, 1).expect("due");
+        assert_eq!((sent.bones, sent.clips), (vec![1, 2, 3], vec![9]));
+        // Just sent: not before the usual gap, and then again for as long as it holds.
+        s.last = Some(began);
+        assert!(again(&s, began + Duration::from_millis(10), began, me, 1).is_none());
+        assert!(again(&s, began + Duration::from_millis(EVERY_MS as u64), began, me, 1).is_some());
+        assert!(again(&s, began + Duration::from_secs(20), began, me, 1).is_some());
+        // Nothing kept: nothing sent.
+        let empty = Sending::default();
+        assert!(again(&empty, began, began, me, 1).is_none());
+    }
+
+    #[test]
+    fn a_second_trip_never_sends_the_first_trips_pose() {
+        let me = Guid::default();
+        let t0 = Instant::now();
+        let s = Sending { kept: Some((Kept { bones: vec![1], clips: vec![], me, connection: 1 }, t0)), ..Default::default() };
+        let first = t0 + Duration::from_millis(30);
+        assert!(again(&s, first, first, me, 1).is_some());
+        // The first trip ends after 2 s, unwatched: no pose read since. The next
+        // begins at once: the kept pose is the first trip's, and goes nowhere.
+        let second = first + Duration::from_secs(2);
+        assert!(again(&s, second, second, me, 1).is_none());
+        // Read after the move began (never the case, a held tick reads none): not this departure's.
+        assert!(again(&s, t0, t0 - Duration::from_millis(1), me, 1).is_none());
+        // Another connection, or another body (respawned, replaced): never ours to send.
+        assert!(again(&s, first, first, me, 2).is_none());
+        let other = Guid { low: 7, high: 0 };
+        assert!(again(&s, first, first, other, 1).is_none());
+    }
 
     #[test]
     fn a_remote_joint_cannot_collapse_or_invert_the_local_body() {

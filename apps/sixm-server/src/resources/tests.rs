@@ -3721,6 +3721,165 @@ fn fivem_server_scripts_hear_the_chat() {
     drop((a, own));
 }
 
+/// A shared car that comes and goes is `object_created` and
+/// `object_removed` for sixm's scripts, and entityCreated / entityRemoved
+/// for FiveM's, once a handler listens.
+#[test]
+fn a_car_coming_and_going_is_heard() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-spawns-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    for d in ["objs", "fxobjs"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("objs/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(root.join("objs/server.luau"), r#"
+        on("object_created", function(o) print(`created {o.id} {o.kind} {o.model} {o.owner}`) end)
+        on("object_removed", function(id, kind) print(`removed {id} {kind}`) end)
+    "#).unwrap();
+    std::fs::write(root.join("fxobjs/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(root.join("fxobjs/server.lua"), r#"
+        AddEventHandler('entityCreated', function(e)
+            print('fx created ' .. NetworkGetNetworkIdFromEntity(e) .. ' ' .. GetEntityType(e))
+        end)
+        AddEventHandler('entityRemoved', function(e) print('fx removed ' .. (e - 0x40000000)) end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    // The first look only learns what is there.
+    std::thread::sleep(Duration::from_millis(500));
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [1., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = |what: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all = lines.lock().unwrap().join("\n");
+            if all.contains(what) || Instant::now() > until {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let all = said(&format!("fx created {car} 2"));
+    assert!(all.contains(&format!("created {car} vehicle 0000000000003d45")), "{all}");
+    assert!(all.contains(&format!("fx created {car} 2")), "{all}");
+    assert!(server.handle().remove_object(car));
+    let all = said(&format!("fx removed {car}"));
+    assert!(all.contains(&format!("removed {car} vehicle")), "{all}");
+    assert!(all.contains(&format!("fx removed {car}")), "{all}");
+    assert_eq!(all.matches("fx created").count(), 1, "{all}");
+}
+
+/// A player getting into a shared car, taking the wheel and getting out is
+/// `player_car` for sixm's scripts and baseevents' car events for FiveM's.
+#[test]
+fn getting_in_and_out_of_a_car_is_heard() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-seats-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    for d in ["cars", "fxcars"] {
+        std::fs::create_dir_all(root.join(d)).unwrap();
+    }
+    std::fs::write(root.join("cars/resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(root.join("cars/server.luau"), r#"
+        on("player_car", function(p, now, before)
+            local function s(x) return if x then `{x.object}/{tostring(x.driver)}` else "none" end
+            print(`car {p.name} {s(now)} was {s(before)} {tostring(p.car and p.car.object)}`)
+        end)
+    "#).unwrap();
+    std::fs::write(root.join("fxcars/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(root.join("fxcars/server.lua"), r#"
+        AddEventHandler('baseevents:enteredVehicle', function(veh, seat, name, net)
+            print('entered ' .. GetPlayerName(source) .. ' ' .. net .. ' ' .. seat .. ' ' .. tostring(veh == 0x40000000 + net))
+        end)
+        AddEventHandler('baseevents:leftVehicle', function(veh, seat, _, net)
+            print('left ' .. GetPlayerName(source) .. ' ' .. (veh - 0x40000000) .. ' ' .. seat)
+        end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [1., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let said = |what: &str| {
+        let until = Instant::now() + Duration::from_secs(5);
+        loop {
+            let all = lines.lock().unwrap().join("\n");
+            if all.contains(what) || Instant::now() > until {
+                return all;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let seated = |seq, seat: i8, flags| PlayerState { seq, seat, seat_parent: car, vehicle: 0x3d45, pos: [1., 0., 0.], flags, ..Default::default() };
+    a.send_state(seated(2, 0, larp_net::flags::IN_VEHICLE));
+    let all = said(&format!("entered alice {car} 0 true"));
+    assert!(all.contains(&format!("car alice {car}/false was none {car}")), "{all}");
+    assert!(all.contains(&format!("entered alice {car} 0 true")), "{all}");
+    a.send_state(seated(3, -1, larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER));
+    let all = said(&format!("car alice {car}/true was {car}/false"));
+    assert!(all.contains(&format!("car alice {car}/true was {car}/false")), "{all}");
+    a.send_state(PlayerState { seq: 4, pos: [3., 0., 0.], ..Default::default() });
+    let all = said(&format!("left alice {car} -1"));
+    assert!(all.contains(&format!("car alice none was {car}/true false")), "{all}");
+    assert!(all.contains(&format!("left alice {car} -1")), "{all}");
+    assert_eq!(all.matches("entered alice").count(), 1, "taking the wheel is no second entry: {all}");
+    drop((a, own));
+}
+
 #[test]
 fn a_private_player_data_key_reaches_only_its_owner() {
     let root = std::env::temp_dir().join(format!("sixm-pdata-{}", std::process::id()));
@@ -3826,6 +3985,147 @@ fn a_round_starts_after_the_resource_served_last() {
     // The last one served has stopped since: the round goes on after its name.
     assert_eq!(names(Some("bb")), ["c", "a", "b"]);
     assert_eq!(round(&BTreeMap::<String, ()>::new(), Some("a")).count(), 0);
+}
+
+/// Which way a player faces and how fast they move, by their last state,
+/// reach server scripts: `player(id).heading` and `.velocity`, and FiveM's
+/// GetEntityHeading, GetEntityVelocity and GetEntitySpeed on their ped.
+#[test]
+fn server_scripts_read_heading_and_velocity() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-motion-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let fx = own.0.join("fxmotion");
+    std::fs::create_dir(&fx).unwrap();
+    std::fs::write(fx.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(fx.join("server.lua"), r#"
+        RegisterCommand('motion', function(_, args)
+            local id = tonumber(args[1])
+            local ped = GetPlayerPed(id)
+            local v = GetEntityVelocity(ped)
+            print(('motion %s %s %s %s'):format(tostring(GetEntityHeading(ped)), tostring(v.x), tostring(GetEntitySpeed(ped)),
+                tostring(GetEntityHeading(GetPlayerPed(999)))))
+            print(('online %s %s'):format(tostring(GetPlayerTimeOnline(id) >= 1), tostring(GetPlayerTimeOnline(999))))
+        end, true)
+    "#).unwrap();
+    let own_dir = own.0.join("motion");
+    std::fs::create_dir(&own_dir).unwrap();
+    std::fs::write(own_dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(own_dir.join("server.luau"), r#"
+        register_command("sixmmotion", function(_, args)
+            local p = player(tonumber(args[1]))
+            print(`sixm {p.heading} {p.velocity.y} {p.online >= 1}`)
+        end, { restricted = true })
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    let id = a.view().id.unwrap();
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], heading: 450.0, velocity: [3., 4., 0.], ..Default::default() });
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.handle().motion(id).is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Past a whole second since alice came in, for `online`.
+    std::thread::sleep(Duration::from_millis(1100));
+    r.console(&format!("motion {id}"));
+    r.console(&format!("sixmmotion {id}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("motion 90 3 5 0"), "{said}");
+    assert!(said.contains("sixm 90 4 true"), "{said}");
+    assert!(said.contains("online true 0"), "{said}");
+    drop((a, r, own));
+}
+
+/// FiveM's server scripts see shared cars as entities: found from their
+/// network ID, the one a player sits in, its owner and place, all of them,
+/// and deleted.
+#[test]
+fn fivem_server_scripts_see_shared_cars() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-fxcars-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let dir = own.0.join("fxcars");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(dir.join("server.lua"), r#"
+        RegisterCommand('cars', function(_, args)
+            local id = tonumber(args[1])
+            local ped = GetPlayerPed(id)
+            local veh = GetVehiclePedIsIn(ped, false)
+            local net = NetworkGetNetworkIdFromEntity(veh)
+            local at = GetEntityCoords(veh)
+            print(('cars %d %s %s %s %s %s %s %s %s'):format(#GetAllVehicles(), tostring(veh ~= 0), tostring(NetworkGetEntityFromNetworkId(net) == veh),
+                tostring(DoesEntityExist(veh)), tostring(GetEntityType(veh)), tostring(NetworkGetEntityOwner(veh) == id),
+                tostring(GetPedInVehicleSeat(veh, -1) == ped), tostring(at.x), tostring(#GetAllPeds())))
+            if args[2] == 'delete' then DeleteEntity(veh) end
+        end, true)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    let ia = a.view().id.unwrap();
+    a.send_state(PlayerState { seq: 1, pos: [1., 0., 0.], ..Default::default() });
+    a.spawn_object(larp_net::ObjectKind::Vehicle, 0x3d45, [7., 0., 0.], 0.);
+    let until = Instant::now() + Duration::from_secs(5);
+    let car = loop {
+        if let Some(id) = a.view().objects.keys().next().copied() {
+            break id;
+        }
+        assert!(Instant::now() < until, "no car");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let flags = larp_net::flags::IN_VEHICLE | larp_net::flags::DRIVER;
+    a.send_state(PlayerState { seq: 2, seat: -1, seat_parent: car, vehicle: 0x3d45, pos: [7., 0., 0.], flags, ..Default::default() });
+    let until = Instant::now() + Duration::from_secs(5);
+    while server.handle().seat(ia).flatten().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    r.console(&format!("cars {ia} delete"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("cars 1 true true true 2 true true 7 1"), "{said}");
+    assert!(server.handle().object(car).is_none(), "deleted");
+    // Their last report still has them in it: a car that is gone is none.
+    r.console(&format!("cars {ia}"));
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("cars 0 false"), "{said}");
+    drop((a, r, own));
 }
 
 /// Resources decide who comes in: a native one with `player_connecting`

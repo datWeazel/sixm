@@ -485,18 +485,23 @@ fn stub_before_grow(page: usize, to: usize) -> Vec<u8> {
     unwind(s)
 }
 
-/// What `VirtualQuery` says of a region.
-#[repr(C)]
-#[derive(Default)]
-struct Region {
-    base: usize,
-    allocation_base: usize,
-    allocation_protect: u32,
-    partition: u16,
-    region_size: usize,
-    state: u32,
-    protect: u32,
-    kind: u32,
+use super::key_budget::{Region, Regions};
+
+static KEY_REGIONS: Mutex<Regions> = Mutex::new(Regions::new());
+
+pub(super) fn forget_key_regions() {
+    KEY_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// Registration only: long-lived title tables behind the native lock.
+pub(super) fn writable_key_data(at: usize, len: usize) -> bool {
+    KEY_REGIONS.lock().unwrap_or_else(|e| e.into_inner()).check(at, len, query_region)
+}
+
+fn query_region(at: usize) -> Option<Region> {
+    let mut r = Region::default();
+    // SAFETY: VirtualQuery reads no memory at at; r is a writable out parameter.
+    (unsafe { VirtualQuery(at as *const u8, &mut r, size_of::<Region>()) } == size_of::<Region>()).then_some(r)
 }
 
 /// Whether all `len` bytes at `at` are the title's own heap memory that may be written: committed,
@@ -511,31 +516,10 @@ pub(super) fn writable_data(at: usize, len: usize) -> bool {
 }
 
 fn writable_where(at: usize, len: usize, data: bool) -> bool {
-    const COMMIT: u32 = 0x1000;
-    const PRIVATE: u32 = 0x20000;
-    const IMAGE: u32 = 0x100_0000;
-    // Other runners keep the title's memory in mapped views (sections), not private pages.
-    const MAPPED: u32 = 0x40000;
-    const WRITE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
-    const DATA_WRITE: u32 = 0x04 | 0x08;
-    const GUARD_OR_NONE: u32 = 0x100 | 0x01;
     let Some(end) = at.checked_add(len) else { return false };
     let mut here = at;
     while here < end {
-        let mut r = Region::default();
-        // SAFETY: VirtualQuery reads no memory at `here`.
-        if unsafe { VirtualQuery(here as *const u8, &mut r, size_of::<Region>()) } == 0 {
-            return false;
-        }
-        let fits = if data {
-            ((r.kind == PRIVATE || r.kind == MAPPED) && r.protect & WRITE != 0) || (r.kind == IMAGE && r.protect & DATA_WRITE != 0)
-        } else {
-            (r.kind == PRIVATE || r.kind == MAPPED) && r.protect & WRITE != 0
-        };
-        if r.state != COMMIT || !fits || r.protect & GUARD_OR_NONE != 0 {
-            return false;
-        }
-        let Some(next) = r.base.checked_add(r.region_size).filter(|&n| n > here) else { return false };
+        let Some(next) = query_region(here).and_then(|r| r.end(here, data)) else { return false };
         here = next;
     }
     true

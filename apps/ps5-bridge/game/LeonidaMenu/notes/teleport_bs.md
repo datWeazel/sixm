@@ -1,0 +1,17 @@
+# Body-shape scan
+
+`bs_scan` is inlined into `teleport_tick`: entry 0x7801, ordinary continuation 0x79da; its out-of-line blocks span 0x7c96–0x800b, 0x800e–0x87ff and 0x8a9c–0x8b3e, interspersed with other code. The include exposes `static void bs_scan(void)`.
+
+`bs` is a body-shape/build catalogue, not a barber shop. The exact 39 category hashes in `kBsCat` (0x8d0e0) resolve through the payload's wardrobe category text table to Build, Full Body Muscle Look, and muscle, weight and volume controls for named body regions. The original table is retained in the include. Category 0 is Build, whose UI index has an extra leading choice.
+
+## Game data and scan
+
+All absolute addresses refer to PPSA38500 01.002.001 runtime addresses. The wardrobe pool rooted at 0xe95fb08 has record-array pointer at +0x10, bucket count at +0x18 and bucket pointer at +0x20. Each 0xd0-byte bucket has 16 signed occupancy bytes, followed at +0x10 by 16 twelve-byte entries. A negative occupancy skips a slot. An entry's first eight bytes are a sortable key; its low 32 bits are the item hash, while the upper 32 bits also index 0x58-byte records. A record has parent hash at +4, category hash at +0x18, attribute-array pointer at +0x30 and 16-bit attribute count at +0x38. Attribute records are 0x18 bytes, with hash at +0, nonzero presence/count at +0xc, and value pointer at +0x10. Parent hashes resolve through game function 0x82deb0 with pool address and hash; the scan examines up to nine records and can perform a ninth final lookup.
+
+Build entries require attribute 0xfa177698, whose first pointed-to word must match either 0x1c2b2213 or 0x6d155a1b selected by bit 2 of the player-context object's +0x294 byte. The context object comes from `**(0xe0dbcb0)+0x20` (that is, pointer at 0xe0dbcb0, then pointer at +0x20). These selectors are consistent with a body/sex restriction, but the hash names are not established. Other categories need no such filter. Each category retains at most 32 keys, sorted as unsigned 64-bit integers; item hashes are copied from the low halves. Category display labels come from the last matching `kWdCats` row.
+
+The scan gets the two-slot player entity and calls GET_ENTITY_COORDS with the true flag even though its result is not used. It obtains an appearance handle using native 0xF3C87E2F9F2FF6B1; if its low 16 bits are not 0xffff, native 0xB50C7619AE6B8700 is called with entity and handle. On success, count and pointer are read at 0xb5065bc and 0xb5065c0 plus `(handle & 0xffff) * 0x80`; at most 255 eight-byte entries are considered. Their first word is matched against every scanned hash; later matches win. Native 0x8D7FC24751107432 releases the handle. Unmatched values default to 1 for Build, 0 for Full Body Muscle Look, and half the category count otherwise.
+
+When not scanning and page 0x1b is open, the first changed valid selection becomes `g_wdReq` with `g_wdVar = 0x44e21c90`; Build subtracts one from its UI value. Scan completion increments `g_rev` even if required pool/context/entity data is missing; in those failure cases only counts are cleared.
+
+The exact game semantic names of the appearance handle, parent lookup, and build-filter attribute are not established. The `WardrobeCategoryRow.text_offset` field is actually the category hash and `u_08` the text offset for this usage; names in the shared table definition are misleading but the binary layout is correct.

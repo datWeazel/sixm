@@ -12,11 +12,12 @@ pub const MAX_MAP_BYTES: usize = 4 * 1024 * 1024;
 /// Map entries (objects and hides) per resource.
 pub const MAX_MAP_ENTRIES: usize = 32_768;
 /// Model files: at most this many and this many bytes per resource.
-pub const MAX_MODELS: usize = 16;
+pub const MAX_MODELS: usize = 4096;
+pub const MAX_MODEL_PARTS: usize = 4096;
 /// The most resources with models that run at once: the server starts no more, and a game takes
 /// no more (the same ones in every game: it goes by what started and stopped, not by timing).
 pub const MAX_MODEL_RESOURCES: usize = 64;
-pub const MAX_MODEL_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_MODEL_BYTES: usize = 20 * 1024 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,8 +48,9 @@ pub fn declared(files: &BTreeMap<String, String>) -> Result<(Vec<(&String, &Stri
         }
         let mut out = Vec::new();
         let mut total = 0usize;
+        let mut seen = std::collections::HashSet::with_capacity(list.len());
         for p in list {
-            if !p.starts_with(dir) || !p.ends_with(end) || out.iter().any(|(q, _): &(&String, &String)| q.eq_ignore_ascii_case(p)) {
+            if !p.starts_with(dir) || !p.ends_with(end) || !seen.insert(p.to_ascii_lowercase()) {
                 return Err(format!("{p}: not a {dir}<name>{end} or listed twice"));
             }
             let (path, text) = files.get_key_value(p).ok_or_else(|| format!("{p}: listed but not sent"))?;
@@ -95,6 +97,14 @@ mod tests {
         let plain = bundle(None, &[("maps/a.map.json", 3), ("models/k.model.json", 3)]);
         let (maps, models) = declared(&plain).unwrap();
         assert!(maps.is_empty() && models.is_empty());
+    }
+
+    #[test]
+    fn a_city_pack_can_declare_all_4096_files() {
+        let models: Vec<_> = (0..4096).map(|i| format!("models/{i}.model.json")).collect();
+        let decl = Declared { maps: vec![], models: models.clone() };
+        let files: Vec<_> = models.iter().map(|p| (p.as_str(), 1)).collect();
+        assert_eq!(declared(&bundle(Some(&decl), &files)).unwrap().1.len(), 4096);
     }
 
     #[test]

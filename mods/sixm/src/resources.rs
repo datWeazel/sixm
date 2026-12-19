@@ -36,6 +36,7 @@
 //!   own radio station in the car we drive (`server_radio`);
 //! - events `tick` (each frame), `player_joined(p)`, `player_left(p)`,
 //!   `player_died(p, death)`, `player_respawned(p)` (other players'),
+//!   `own_died(death)`, `own_respawned()` (our own player's),
 //!   `server_notice(text)`, `resource_started(name)`.
 //!
 //! What scripts can't do: run sixm's own commands (join, name, spawn...),
@@ -204,6 +205,10 @@ struct Shared {
     /// `input.block`: the game's control actions each resource keeps from
     /// the game, until it gives them back or stops.
     blocked: BTreeMap<String, std::collections::BTreeSet<u32>>,
+    /// The named claims behind each resource's blocks (`input.block`'s
+    /// `claim`, "" when none is given): an action stays in `blocked` until
+    /// the resource's last claim on it ends.
+    block_claims: BTreeMap<String, BTreeMap<u32, std::collections::BTreeSet<String>>>,
     /// `screen.fade`: each resource's fade of the screen.
     fades: crate::ui::fade::Fades,
     /// `screen.effect` and `screen.filter`: each resource's effects and filter.
@@ -240,6 +245,8 @@ struct Shared {
     /// What each other resource asked the map to show (`map.marks`), by
     /// resource name.
     map_marks: std::collections::BTreeMap<String, Vec<crate::race::Mark>>,
+    /// The numbers each resource put on the map (`map.numbers`).
+    map_numbers: crate::map_numbers::Wanted,
     /// The ground markers each resource asked for (`marker.set`).
     markers: crate::world_markers::Wanted,
     /// The lights each resource keeps (`light.set`).
@@ -386,6 +393,7 @@ impl Shared {
         self.text.remove(owner);
         self.pad_hidden.remove(owner);
         self.blocked.remove(owner);
+        self.block_claims.remove(owner);
         self.route_text(None);
         self.retyped(before);
     }
@@ -395,7 +403,9 @@ impl Shared {
     /// load fails, and with no running VM stop() never releases them.
     fn release_failed_start(&mut self, owner: &str) {
         self.release_input(owner);
+        end_route(owner);
         self.map_marks.remove(owner);
+        self.map_numbers.release(owner);
         crate::map_icons::release(owner);
         self.release_peds(owner);
 
@@ -615,7 +625,7 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
         Ok(())
     })?;
     let (shared, owner) = (shared.clone(), vm.name().to_owned());
-    vm.function("input", "block", move |_, (name, on): (Value, bool)| {
+    vm.function("input", "block", move |_, (name, on, claim): (Value, bool, Option<String>)| {
         use crate::control_actions as control;
         let action = match name {
             Value::String(name) => name.to_str().ok().and_then(|n| control::action(&n)),
@@ -623,7 +633,20 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
             Value::Number(n) => control::hash(n),
             _ => None,
         }.ok_or_else(|| mlua::Error::runtime("expected an INPUT_* name or a non-zero 32-bit action hash"))?;
+        let claim = claim.unwrap_or_default();
+        if claim.len() > 32 {
+            return Err(mlua::Error::runtime("a claim name is at most 32 bytes"));
+        }
         let mut s = shared.borrow_mut();
+        let has = |s: &Shared| s.block_claims.get(&owner).and_then(|a| a.get(&action)).is_some_and(|c| c.contains(&claim));
+        if on == has(&s) {
+            // This claim already holds it, or never did: nothing changes.
+            return Ok(false);
+        }
+        let claims_held = s.block_claims.get(&owner).map_or(0, |a| a.values().map(|c| c.len()).sum::<usize>());
+        if on && claims_held >= control::CLAIMS_PER_RESOURCE {
+            return Err(mlua::Error::runtime("too many block claims for this resource"));
+        }
         if on && !s.blocked.get(&owner).is_some_and(|held| held.contains(&action)) {
             if s.blocked.get(&owner).is_some_and(|held| held.len() >= control::PER_RESOURCE) {
                 return Err(mlua::Error::runtime("too many blocked controls for this resource"));
@@ -634,12 +657,23 @@ fn input_claims(vm: &Vm, shared: &Rc<RefCell<Shared>>) -> Result<(), String> {
                 return Err(mlua::Error::runtime("too many blocked controls across resources"));
             }
         }
+        let actions = s.block_claims.entry(owner.clone()).or_default();
+        let claims = actions.entry(action).or_default();
+        if on { claims.insert(claim); } else { claims.remove(&claim); }
+        let last_gone = claims.is_empty();
+        if last_gone {
+            actions.remove(&action);
+            if actions.is_empty() {
+                s.block_claims.remove(&owner);
+            }
+        }
         let held = s.blocked.entry(owner.clone()).or_default();
-        if on { held.insert(action); } else { held.remove(&action); }
+        if on { held.insert(action); } else if last_gone { held.remove(&action); }
         if held.is_empty() {
             s.blocked.remove(&owner);
         }
-        Ok(())
+        // This claim took the block, or gave it up.
+        Ok(true)
     })?;
     Ok(())
 }
@@ -717,6 +751,20 @@ fn map_marks(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(
             sh.map_marks.insert(owner.clone(), marks);
         }
         Ok(true)
+    })
+}
+
+/// `map.numbers(list, options)`: this resource's numbers on the map
+/// ([`crate::map_numbers`]), in place of the last list. Nil or an empty list
+/// takes them off. False when this build can't draw them.
+fn map_numbers(vm: &Vm, shared: &Rc<RefCell<Shared>>, supported: bool) -> Result<(), String> {
+    let (shared, owner) = (shared.clone(), vm.name().to_owned());
+    vm.function("map", "numbers", move |_, (list, options): (Option<Table>, Option<Table>)| {
+        let asked = crate::map_numbers::parse(list, options)?;
+        if supported {
+            shared.borrow_mut().map_numbers.set(&owner, asked);
+        }
+        Ok(supported)
     })
 }
 
@@ -1889,6 +1937,7 @@ fn end_scripts(vm: &Vm, name: &str) -> Vec<String> {
     crate::game_text::release(name);
     crate::script_cam::release(name);
     crate::ped_hide::release(name);
+    end_route(name);
     errors
 }
 
@@ -2018,6 +2067,8 @@ struct Runtime {
     race_marks: crate::race::RaceMarks,
     /// The game's blips and checkpoints for `map.marks`, all resources together.
     map_marks: crate::race::RaceMarks,
+    /// The game's blips for `map.numbers`, all resources together.
+    map_numbers: crate::map_numbers::Numbers,
     /// The game's ground markers for `marker.set`, all resources together.
     markers: crate::world_markers::Markers,
     race_organizers: crate::race_organizers::Organizers,
@@ -2116,6 +2167,10 @@ pub fn queue(e: &Event) {
 enum LocalWantedEvent {
     Changed { level: u8, previous: u8 },
     Busted { pos: [f32; 3], wanted: u8 },
+    /// Our own player died: killed by player `killer`, if one, where they lie.
+    Died { killer: Option<u32>, weapon: u64, pos: Option<[f32; 3]> },
+    /// Our own player is back on their feet.
+    Respawned,
 }
 
 const MAX_LOCAL_WANTED_EVENTS: usize = 64;
@@ -2143,6 +2198,17 @@ pub fn wanted_changed(level: u8, previous: u8) {
 /// running client resource scripts.
 pub fn player_busted(pos: [f32; 3], wanted: u8) {
     push_local_wanted(LocalWantedEvent::Busted { pos, wanted });
+}
+
+/// Queues a local `"own_died"` event for running client resource scripts:
+/// this player's own death, as their game tells the server.
+pub fn own_died(killer: Option<u32>, weapon: u64, pos: Option<[f32; 3]>) {
+    push_local_wanted(LocalWantedEvent::Died { killer, weapon, pos });
+}
+
+/// Queues a local `"own_respawned"` event: this player is back on their feet.
+pub fn own_respawned() {
+    push_local_wanted(LocalWantedEvent::Respawned);
 }
 
 fn cache_path(m: &Mod, hash: &str) -> std::path::PathBuf {
@@ -2314,12 +2380,13 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
                 rt.stop(m, &n);
             }
             rt.wanted.clear();
-            // The map tick runs only while connected: the map's objects and hides go now.
+            // Withdraw the map now; the placement tick keeps confirming deletes after disconnect.
             crate::map_objects::clear(m);
         crate::map_parts::clear(m);
         #[cfg(windows)]
         crate::own_models::release(None);
         }
+        take_off_ended_routes(m);
         let local_wanted = drain_local_wanted();
         if client.is_some() {
             for ev in local_wanted {
@@ -2454,6 +2521,7 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             }
             let mine = crate::race::merged(&by_resource);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
+            rt.map_numbers.tick(m, &s.map_numbers);
             if !std::mem::replace(&mut rt.looks_adopted, true) {
                 crate::tailor::adopt(m);
             }
@@ -2603,18 +2671,22 @@ pub fn eval(resource: &str, code: &str) -> Result<String, String> {
     with_rt(|rt| rt.running.get(resource).ok_or_else(|| format!("{resource} isn't running"))?.vm.eval(code).map(|v| v.to_string()))
 }
 
-/// Stops every resource (leaving a server, sixm unloading).
-pub fn stop_all(m: &Mod) {
+/// Final stop: unlike a disconnect, nothing is left for another mod tick.
+fn stop_all(m: &Mod) {
     crate::script_map::refresh(None);
     with_rt(|rt| {
         let names: Vec<String> = rt.running.keys().cloned().collect();
         for n in names {
             rt.stop(m, &n);
         }
+        // No tick comes after this: the routes of the resources just
+        // stopped go now, with the same checks.
+        take_off_ended_routes(m);
         rt.shared.borrow_mut().player_data.clear();
         rt.player_blips.clear(m);
         rt.race_marks.clear(m);
         rt.map_marks.clear(m);
+        rt.map_numbers.clear(m);
         crate::map_icons::release_all();
         crate::labels::release_all();
 
@@ -2630,7 +2702,7 @@ pub fn stop_all(m: &Mod) {
         rt.god.clear_all(m);
         crate::wanted::cancel();
         crate::car_tune::clear(m);
-        crate::map_objects::clear(m);
+        crate::map_objects::finish(m);
         crate::map_parts::clear(m);
         #[cfg(windows)]
         crate::own_models::release(None);
@@ -2676,7 +2748,7 @@ pub fn unload(m: &Mod) {
 
 /// What runs, for `mod sixm resources`.
 pub fn player_blips_report(m: &Mod) -> String {
-    with_rt(|rt| format!("{} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report()))
+    with_rt(|rt| format!("{} | {} | {} | {} | {} | {} | {}", rt.player_blips.report(m, rt.shared.borrow().player_blips), rt.race_marks.report(m), rt.markers.report(m, &rt.shared.borrow().markers), rt.race_organizers.report(), rt.placed_peds.report(), rt.race_car.report(), rt.map_numbers.report()))
 }
 
 pub fn report() -> String {
@@ -3028,6 +3100,19 @@ impl Runtime {
                     })],
                 );
             }
+            LocalWantedEvent::Died { killer, weapon, pos } => {
+                let mut death = serde_json::json!({ "weapon": weapon });
+                if let Some(k) = killer {
+                    death["killer"] = Json::from(k);
+                }
+                if let Some([x, y, z]) = pos {
+                    death["x"] = Json::from(x);
+                    death["y"] = Json::from(y);
+                    death["z"] = Json::from(z);
+                }
+                self.fire_all(m, "own_died", &[death]);
+            }
+            LocalWantedEvent::Respawned => self.fire_all(m, "own_respawned", &[]),
         }
     }
 
@@ -3083,6 +3168,7 @@ impl Runtime {
         }
         // Its map marks go with it; the next tick takes them off the map.
         s.map_marks.remove(name);
+        s.map_numbers.release(name);
         crate::map_icons::release(name);
         // So do the people it placed: those that have stood their time at
         // once, the rest as they come.
@@ -3274,11 +3360,11 @@ impl Runtime {
                     say(m, &format!("[{name}] maps and models not used: {e}"), Tone::Warn);
                     Default::default()
                 });
-                crate::map_objects::load(m, &name, maps);
                 #[cfg(windows)]
-                crate::own_models::serve(m, &name, &models);
+                crate::own_models::serve(m, &name, &models, &b.files);
                 #[cfg(not(windows))]
                 let _ = models;
+                crate::map_objects::load(m, &name, maps);
                 let voice = name == larp_net::server::VOICE_RESOURCE;
                 self.running.insert(name, Running { vm, hash: b.hash });
                 if voice { VOICE_RUNNING.store(true, std::sync::atomic::Ordering::Release); }
@@ -3960,6 +4046,7 @@ impl Runtime {
         })?;
 
         map_marks(vm, &self.shared, crate::race::supported(m))?;
+        map_numbers(vm, &self.shared, crate::map_numbers::supported(m))?;
         // Only the PNGs: a bundle can also carry megabytes of models.
         let pngs = b.files.iter().filter(|(p, _)| p.to_ascii_lowercase().ends_with(".png")).map(|(p, d)| (p.clone(), d.clone())).collect();
         map_icon(vm, pngs, crate::race::supported(m)
@@ -4278,9 +4365,7 @@ impl Runtime {
         let mm = m.clone();
         vm.function("", "waypoint", move |lua, ()| {
             use mlua::IntoLuaMulti;
-            let active = mm.call(larp_mod_api::natives::IS_WAYPOINT_ACTIVE,
-                &larp_mod_api::Args::new()).map(|r| r.int());
-            if let Some(point) = read_marker(active, || larp_mod_api::script::map::get_waypoint_coords(&mm)) {
+            if let Some(point) = current_waypoint(&mm) {
                 return (point.x, point.y, point.z).into_lua_multi(lua);
             }
             Value::Nil.into_lua_multi(lua)
@@ -4789,18 +4874,207 @@ fn map_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         let k = key("map.loaded", part)?;
         Ok(mm.call(n::IS_IPL_ACTIVE_HASH, &Args::new().u64(k)).is_some_and(|r| r.bool()))
     })?;
-    let mm = m.clone();
-    vm.function("map", "waypoint", waypoint_fn(move |place| match place {
-        Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
-        None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "waypoint", waypoint_fn(move |place| {
+        let ok = match place {
+            Some((x, y, z)) => larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_some(),
+            None => larp_mod_api::script::map::set_waypoint_off(&mm).is_some(),
+        };
+        if !ok {
+            return (false, None);
+        }
+        let mut set = waypoint_set();
+        let token = next_waypoint_token();
+        *set = place.map(|(x, y, _)| Waypoint { owner: owner.clone(), at: [x, y], token, route: false });
+        (true, place.map(|_| token))
     }))?;
+    // `map.waypoint(x, y, z)` that lasts as long as the resource: when it
+    // stops, the waypoint goes too, if it is still the one it set.
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "route", move |_, (x, y, z): (f64, f64, f64)| {
+        let Some((x, y, z)) = waypoint_place(&[Value::Number(x), Value::Number(y), Value::Number(z)]).map_err(mlua::Error::runtime)? else {
+            return Ok((false, None));
+        };
+        if larp_mod_api::script::map::set_new_waypoint_at_coord(&mm, x, y, z, 0).is_none() {
+            return Ok((false, None));
+        }
+        let token = next_waypoint_token();
+        *waypoint_set() = Some(Waypoint { owner: owner.clone(), at: [x, y], token, route: true });
+        Ok((true, Some(token)))
+    })?;
+    // Takes off the waypoint this resource set, only while it is still the
+    // one the player has: not one the player or another resource set since.
+    let (mm, owner) = (m.clone(), vm.name().to_owned());
+    vm.function("map", "waypoint_release", move |_, token: Option<u64>| {
+        let now = current_waypoint(&mm).map(|p| [p.x, p.y]);
+        let mut set = waypoint_set();
+        let mine = waypoint_still_mine(set.as_ref(), &owner, token, now);
+        if set.as_ref().is_some_and(|w| w.owner == owner && token.is_none_or(|t| t == w.token)) {
+            *set = None;
+        }
+        drop(set);
+        Ok(mine && larp_mod_api::script::map::set_waypoint_off(&mm).is_some())
+    })?;
     Ok(())
+}
+
+/// The waypoint a resource set last with `map.waypoint`, where, and the
+/// number that call returned: which resource, and which of its calls, may
+/// take it off again with `map.waypoint_release`.
+struct Waypoint {
+    owner: String,
+    at: [f32; 2],
+    token: u64,
+    /// Set by `map.route`: it goes when its resource stops.
+    route: bool,
+}
+
+/// The routes of stopped resources, by number, to take off at the next
+/// tick (stopping has no game to call).
+static ROUTES_ENDED: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+
+/// Resource `owner` stops: the route it set with `map.route`, if it is
+/// still the waypoint it set, goes at the next tick. A waypoint it set
+/// with `map.waypoint` stays, as the player's.
+fn end_route(owner: &str) {
+    if let Some(w) = waypoint_set().as_ref().filter(|w| w.owner == owner && w.route) {
+        ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()).push(w.token);
+    }
+}
+
+/// Takes off the routes of resources that stopped, each only while it is
+/// still the waypoint that resource set.
+fn take_off_ended_routes(m: &Mod) {
+    take_off_ended_routes_with(|| current_waypoint(m).map(|p| [p.x, p.y]), || {
+        larp_mod_api::script::map::set_waypoint_off(m);
+    });
+}
+
+/// `take_off_ended_routes` with the game's waypoint read by `now` and
+/// taken off by `off`.
+fn take_off_ended_routes_with(now: impl Fn() -> Option<[f32; 2]>, off: impl Fn()) {
+    let ended = std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    for token in ended {
+        let now = now();
+        let mut set = waypoint_set();
+        let Some(owner) = set.as_ref().filter(|w| w.token == token).map(|w| w.owner.clone()) else { continue };
+        let still = waypoint_still_mine(set.as_ref(), &owner, Some(token), now);
+        *set = None;
+        drop(set);
+        if still {
+            off();
+        }
+    }
+}
+
+/// The number of the next waypoint set: it only goes up, whatever is
+/// cleared, so an old route's number never names a newer waypoint.
+fn next_waypoint_token() -> u64 {
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
+/// A route goes with its resource, only while it is still that route's
+/// waypoint; a waypoint set with `map.waypoint` stays.
+#[test]
+fn a_stopped_resources_route_is_marked_to_go_only_while_it_is_its_own() {
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let ended = || std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    ended();
+    *waypoint_set() = Some(Waypoint { owner: "routes-a".into(), at: [1.0, 2.0], token: 900, route: true });
+    end_route("routes-b");
+    assert!(ended().is_empty(), "another resource's");
+    end_route("routes-a");
+    assert_eq!(ended(), vec![900]);
+    *waypoint_set() = Some(Waypoint { owner: "routes-a".into(), at: [1.0, 2.0], token: 901, route: false });
+    end_route("routes-a");
+    assert!(ended().is_empty(), "map.waypoint's stays");
+    *waypoint_set() = None;
+}
+
+/// The waypoint tests share the one waypoint record: one at a time.
+#[cfg_attr(not(test), allow(dead_code))]
+static WAYPOINT_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// An ended route goes at once when asked: the final stop asks right
+/// after stopping every resource, with no tick to come. A waypoint set
+/// between the stop and that call stays.
+#[test]
+fn ended_routes_go_when_taken_off_and_a_newer_waypoint_stays() {
+    use std::cell::Cell;
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = std::mem::take(&mut *ROUTES_ENDED.lock().unwrap_or_else(|e| e.into_inner()));
+    let offs = Cell::new(0);
+    *waypoint_set() = Some(Waypoint { owner: "routes-c".into(), at: [5.0, 6.0], token: 950, route: true });
+    end_route("routes-c");
+    take_off_ended_routes_with(|| Some([5.0, 6.0]), || offs.set(offs.get() + 1));
+    assert_eq!(offs.get(), 1);
+    assert!(waypoint_set().is_none());
+    // Stopped, then another waypoint set before the route was taken off.
+    *waypoint_set() = Some(Waypoint { owner: "routes-c".into(), at: [5.0, 6.0], token: 951, route: true });
+    end_route("routes-c");
+    *waypoint_set() = Some(Waypoint { owner: "routes-d".into(), at: [9.0, 9.0], token: 952, route: false });
+    take_off_ended_routes_with(|| Some([9.0, 9.0]), || offs.set(offs.get() + 1));
+    assert_eq!(offs.get(), 1, "the newer one stays");
+    assert!(waypoint_set().is_some());
+    *waypoint_set() = None;
+}
+
+#[test]
+fn a_waypoint_number_is_never_given_twice() {
+    let _one = WAYPOINT_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let a = next_waypoint_token();
+    // A clear in between changes nothing: the next is still newer.
+    *waypoint_set() = None;
+    let b = next_waypoint_token();
+    assert!(b > a);
+}
+
+fn waypoint_set() -> std::sync::MutexGuard<'static, Option<Waypoint>> {
+    static SET: std::sync::Mutex<Option<Waypoint>> = std::sync::Mutex::new(None);
+    SET.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The player's waypoint now, as `waypoint()` reads it.
+fn current_waypoint(m: &Mod) -> Option<larp_mod_api::Vector3> {
+    let active = m.call(larp_mod_api::natives::IS_WAYPOINT_ACTIVE, &larp_mod_api::Args::new()).map(|r| r.int());
+    read_marker(active, || larp_mod_api::script::map::get_waypoint_coords(m))
+}
+
+/// Whether the player's waypoint `now` is still the one `owner` set: no
+/// other resource set one since, and it is where they put it (within a
+/// metre; the game may move its height). Taken off or moved by the player:
+/// not theirs any more. With `token`, only the waypoint of the call that
+/// returned it: not a later one the same resource set.
+fn waypoint_still_mine(set: Option<&Waypoint>, owner: &str, token: Option<u64>, now: Option<[f32; 2]>) -> bool {
+    match (set, now) {
+        (Some(w), Some(now)) => {
+            w.owner == owner && token.is_none_or(|t| t == w.token) && (w.at[0] - now[0]).hypot(w.at[1] - now[1]) <= 1.0
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn a_resource_takes_off_only_the_waypoint_it_still_has() {
+    let mine = Some(Waypoint { owner: "police".to_string(), at: [100.0, -50.0], token: 7, route: false });
+    assert!(waypoint_still_mine(mine.as_ref(), "police", None, Some([100.4, -50.2])));
+    assert!(waypoint_still_mine(mine.as_ref(), "police", Some(7), Some([100.0, -50.0])));
+    // An older call's number: the resource set this one since (a blip's
+    // route, then a waypoint of its own), and the old route leaves it.
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", Some(6), Some([100.0, -50.0])));
+    // Another resource set the last one, or none was set.
+    assert!(!waypoint_still_mine(mine.as_ref(), "taxi", None, Some([100.0, -50.0])));
+    assert!(!waypoint_still_mine(None, "police", None, Some([100.0, -50.0])));
+    // The player moved it or took it off.
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", None, Some([300.0, 20.0])));
+    assert!(!waypoint_still_mine(mine.as_ref(), "police", None, None));
 }
 
 /// `map.waypoint` as Lua calls it: the arguments are checked as they came,
 /// before `set` touches the waypoint, so a stray nil or extra argument
 /// raises instead of clearing or moving the player's waypoint.
-fn waypoint_fn(set: impl Fn(Option<(f32, f32, f32)>) -> bool) -> impl Fn(&Lua, Variadic<Value>) -> mlua::Result<bool> {
+fn waypoint_fn(set: impl Fn(Option<(f32, f32, f32)>) -> (bool, Option<u64>)) -> impl Fn(&Lua, Variadic<Value>) -> mlua::Result<(bool, Option<u64>)> {
     move |_, args| Ok(set(waypoint_place(&args).map_err(mlua::Error::runtime)?))
 }
 
@@ -4830,7 +5104,7 @@ fn map_waypoint_leaves_the_waypoint_alone_on_a_bad_call() {
     let lua = Lua::new();
     let waypoint = Rc::new(RefCell::new(Some((1., 2., 3.))));
     let w = waypoint.clone();
-    let f = lua.create_function(waypoint_fn(move |place| { *w.borrow_mut() = place; true })).unwrap();
+    let f = lua.create_function(waypoint_fn(move |place| { *w.borrow_mut() = place; (true, None) })).unwrap();
     lua.globals().set("waypoint", f).unwrap();
     let call = |src: &str| lua.load(src).eval::<bool>();
     assert_eq!(call("return waypoint(-1731, -3975.8, 0.4)").unwrap(), true);
@@ -4980,6 +5254,18 @@ fn car_api(vm: &Vm, m: &Mod) -> Result<(), String> {
         Ok(Value::Boolean(crate::car_lights::ask_lights(
             &mm, &owner, want,
         )))
+    })?;
+    let owner = vm.name().to_owned();
+    // What this resource holds now, as `car.lights` takes it: one call can
+    // change one part and keep the rest, for as long as the hold lasts.
+    vm.function("car", "lights_held", move |lua, ()| {
+        let held = crate::car_lights::held(&owner);
+        let t = lua.create_table()?;
+        if let Some(on) = held.headlights { t.set("headlights", on)?; }
+        if let Some(high) = held.high_beams { t.set("high_beams", high)?; }
+        if let Some(mode) = held.indicators { t.set("indicators", indicator_name(mode))?; }
+        if let Some(level) = held.siren { t.set("siren", level)?; }
+        Ok(t)
     })?;
     let (mm, owner) = (m.clone(), vm.name().to_owned());
     // A real boolean holds the engine; nil releases it without starting.
@@ -5458,7 +5744,7 @@ mod input_tests {
 
     use super::{
         Change, HEALTH_LIMIT, Json, Limits, LocalWantedEvent, REVIVE_RANGE, Rc, RefCell, Shared,
-        Vm, from_page, health_amount, input_claims, label_calls, map_marks, map_part, ped_set,
+        Vm, from_page, health_amount, input_claims, label_calls, map_marks, map_numbers, map_part, ped_set,
         placed_peds, revive_point, run_started, wanted_calls, wanted_level_arg, weapon_hex,
     };
     use larp_mod_api::{Panel, Surface, Tone, Vector3};
@@ -7713,6 +7999,33 @@ mod input_tests {
         assert_eq!(crate::combat::wanted_cap_of("wanted-stop-bus"), None);
     }
 
+    /// The player's own death and respawn reach every client resource, with
+    /// the killer only when the game named one and the place when it was read.
+    #[test]
+    fn own_death_and_respawn_reach_client_scripts() {
+        let m = larp_mod_api::Mod::new(&bare_host::API, "own-death-test").unwrap();
+        use super::{Running, Runtime};
+        let mut rt = Runtime::default();
+        let vm = Vm::new("hud", Limits::CLIENT, |_| {}).unwrap();
+        vm.load("h", r#"
+            seen = {}
+            on("own_died", function(d) table.insert(seen, d) end)
+            on("own_respawned", function(...) table.insert(seen, select('#', ...)) end)
+        "#).unwrap();
+        rt.running.insert("hud".into(), Running { vm: Rc::new(vm), hash: "same".into() });
+        rt.fire_local_wanted(&m, LocalWantedEvent::Died { killer: Some(7), weapon: 0x1b06d571, pos: Some([1.5, -2.0, 30.0]) });
+        rt.fire_local_wanted(&m, LocalWantedEvent::Respawned);
+        rt.fire_local_wanted(&m, LocalWantedEvent::Died { killer: None, weapon: 0, pos: None });
+        assert_eq!(
+            rt.running["hud"].vm.eval("seen").unwrap(),
+            serde_json::json!([
+                {"killer": 7, "weapon": 0x1b06d571, "x": 1.5, "y": -2, "z": 30},
+                0,
+                {"weapon": 0},
+            ])
+        );
+    }
+
     #[test]
     fn local_wanted_events_deliver_expected_payloads_to_client_scripts() {
         let m = larp_mod_api::Mod::new(&bare_host::API, "wanted-events-test").unwrap();
@@ -7760,6 +8073,35 @@ mod input_tests {
             vm.eval("seen_busted").unwrap(),
             serde_json::json!("10.0,-20.5,4.0:3")
         );
+    }
+
+    #[test]
+    fn map_numbers_belong_to_their_resource() {
+        let vm = Vm::new("postal", Limits::CLIENT, |_| {}).unwrap();
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        map_numbers(&vm, &shared, true).unwrap();
+        let on = |owner: &str| shared.borrow().map_numbers.count(owner);
+        // A failed start takes off what it put up.
+        vm.load(
+            "first",
+            r#"assert(map.numbers({{x=1, y=2, number=3012}, {x=9, y=2, number=3013}}, {label="Postal"}))"#,
+        )
+        .unwrap();
+        assert!(vm.load("second", "error('bad')").is_err());
+        assert_eq!(on("postal"), 2);
+        shared.borrow_mut().release_failed_start("postal");
+        assert_eq!(on("postal"), 0);
+        // A wrong list changes nothing; nil takes them off.
+        vm.load("third", r#"assert(map.numbers({{x=1, y=2, number="0042"}}))"#).unwrap();
+        assert!(vm.load("fourth", r#"map.numbers({{x=1, y=2, number="B12"}})"#).is_err());
+        assert_eq!(on("postal"), 1);
+        vm.load("fifth", "assert(map.numbers(nil))").unwrap();
+        assert_eq!(on("postal"), 0);
+        // A build that can't draw them says so.
+        let old = Vm::new("old", Limits::CLIENT, |_| {}).unwrap();
+        map_numbers(&old, &shared, false).unwrap();
+        old.load("first", "assert(map.numbers({{x=1, y=2, number=1}}) == false)").unwrap();
+        assert_eq!(on("old"), 0);
     }
 
     #[test]
@@ -8244,6 +8586,117 @@ mod input_tests {
         input_claims(&other, &shared).unwrap();
         other.load("limit", "input.block(2, true); assert(not pcall(input.block, 999, true))").unwrap();
         assert_eq!(super::blocked_actions(&shared.borrow()).len(), 64);
+    }
+
+    /// FiveM's `SetPlayerControl` against the real block limit: all its
+    /// blocks or none. Refused partway, it gives back what it took, keeps
+    /// the resource's other blocks, says control is on, and a later call
+    /// tries again.
+    #[test]
+    fn fivem_player_control_takes_all_its_blocks_or_none() {
+        let (vm, shared) = editor();
+        vm.function("", "me", |lua, ()| sixm_script::to_lua(lua, &serde_json::json!({"id": 3}))).unwrap();
+        for f in ["has_key", "pressed", "down"] {
+            vm.function("input", f, |_, _: mlua::Value| Ok(false)).unwrap();
+        }
+        vm.function("input", "overlay_busy", |_, ()| Ok(false)).unwrap();
+        vm.set("CLIENT", true).unwrap();
+        vm.enable_fivem(&sixm_script::fivem::Info::default()).unwrap();
+        let held = |vm: &Vm| shared.borrow().blocked.get(vm.name()).map_or(0, |b| b.len());
+        let jump = crate::control_actions::action("jump").unwrap();
+        let has_jump = || shared.borrow().blocked.get("editor").is_some_and(|b| b.contains(&jump));
+        let off = |vm: &Vm| vm.load_fivem("off", "SetPlayerControl(PlayerId(), false)").unwrap();
+        let on = |vm: &Vm| vm.load_fivem("on", "SetPlayerControl(PlayerId(), true)").unwrap();
+        let control_on = |vm: &Vm| vm.eval("return IsPlayerControlOn(PlayerId())").unwrap();
+        // Ten of the sixteen taken, one of them a control SetPlayerControl
+        // locks too: its other seven don't fit, and it takes none.
+        vm.load("fill", "input.block('jump', true) for i = 1, 9 do input.block(i, true) end").unwrap();
+        off(&vm);
+        assert_eq!(held(&vm), 10, "nothing of the refused set is left");
+        assert!(has_jump(), "the resource's own jump block stays");
+        assert_eq!(control_on(&vm), Json::Bool(true));
+        // Room made: the same call takes all eight claims.
+        vm.load("free", "for i = 1, 3 do input.block(i, false) end").unwrap();
+        off(&vm);
+        assert_eq!(held(&vm), 14);
+        assert_eq!(control_on(&vm), Json::Bool(false));
+        // The script's own jump block ends while control is off (a menu
+        // closing): the lock still holds jump.
+        vm.load("menu", "input.block('jump', false)").unwrap();
+        assert!(has_jump(), "the lock's own claim on jump");
+        // A per-frame block of jump that stops doesn't end the lock's.
+        vm.load_fivem("frame", "DisableControlAction(0, 22, true)").unwrap();
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(has_jump());
+        on(&vm);
+        assert!(!has_jump(), "no claim on jump is left");
+        assert_eq!(held(&vm), 6, "the resource's other blocks stay");
+        // The other order: locked first, then the script blocks jump its own
+        // way; control coming back leaves that block, and ending it frees jump.
+        off(&vm);
+        vm.load("menu", "input.block('jump', true)").unwrap();
+        on(&vm);
+        assert!(has_jump(), "the script's own claim on jump");
+        assert_eq!(held(&vm), 7);
+        vm.load("menu", "input.block('jump', false)").unwrap();
+        assert!(!has_jump());
+    }
+
+    /// A per-frame block refused for room is asked again once there is
+    /// room; and two resources blocking the same action each keep theirs.
+    #[test]
+    fn a_refused_frame_block_is_asked_again_and_resources_keep_their_own() {
+        let (vm, shared) = editor();
+        vm.function("", "me", |lua, ()| sixm_script::to_lua(lua, &serde_json::json!({"id": 3}))).unwrap();
+        for f in ["has_key", "pressed", "down"] {
+            vm.function("input", f, |_, _: mlua::Value| Ok(false)).unwrap();
+        }
+        vm.function("input", "overlay_busy", |_, ()| Ok(false)).unwrap();
+        vm.set("CLIENT", true).unwrap();
+        vm.enable_fivem(&sixm_script::fivem::Info::default()).unwrap();
+        let jump = crate::control_actions::action("jump").unwrap();
+        let holds_jump = |who: &str| shared.borrow().blocked.get(who).is_some_and(|b| b.contains(&jump));
+        vm.load("fill", "for i = 1, 16 do input.block(i, true) end").unwrap();
+        vm.load_fivem("frame", "ok = pcall(DisableControlAction, 0, 22, true)").unwrap();
+        assert_eq!(vm.eval("return ok").unwrap(), Json::Bool(false));
+        assert!(!holds_jump("editor"));
+        vm.load("free", "input.block(1, false)").unwrap();
+        vm.load_fivem("frame", "DisableControlAction(0, 22, true)").unwrap();
+        assert!(holds_jump("editor"), "taken once there is room");
+        // Another resource's own block of jump outlives this one's frame block.
+        shared.borrow_mut().blocked.entry("other".into()).or_default().insert(jump);
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(vm.fire("tick", &[]).is_empty());
+        assert!(!holds_jump("editor") && holds_jump("other"));
+        assert!(super::blocked_actions(&shared.borrow()).contains(&jump));
+    }
+
+    /// Claim names are bounded: a resource holds at most 64 claims, a 65th
+    /// on an action it already blocks is refused before anything is kept,
+    /// and giving claims back makes room again without touching the others.
+    #[test]
+    fn a_resource_holds_a_bounded_number_of_block_claims() {
+        let (vm, shared) = editor();
+        let claims = |vm: &Vm| shared.borrow().block_claims.get(vm.name()).map_or(0, |a| a.values().map(|c| c.len()).sum::<usize>());
+        let jump = crate::control_actions::action("jump").unwrap();
+        vm.load("many", "for i = 1, 64 do input.block('jump', true, 'c' .. i) end").unwrap();
+        assert_eq!(claims(&vm), 64);
+        let err = vm.load("one more", "input.block('jump', true, 'c65')").unwrap_err().to_string();
+        assert!(err.contains("too many block claims"), "{err}");
+        assert_eq!(claims(&vm), 64, "nothing kept of the refused claim");
+        // Giving back is never refused, and frees room for one more.
+        assert_eq!(vm.eval("return input.block('jump', false, 'c1')").unwrap(), Json::Bool(true));
+        vm.load("again", "input.block('jump', true, 'c65')").unwrap();
+        assert_eq!(claims(&vm), 64);
+        // Over and over: taking and giving back the same claim keeps one record.
+        vm.load("churn", "for _ = 1, 100 do input.block('jump', false, 'c65') input.block('jump', true, 'c65') end").unwrap();
+        assert_eq!(claims(&vm), 64);
+        // Every claim given back: the action is free and nothing is kept.
+        vm.load("all", "for i = 2, 65 do input.block('jump', false, 'c' .. i) end").unwrap();
+        assert_eq!(claims(&vm), 0);
+        assert!(shared.borrow().block_claims.get(vm.name()).is_none());
+        assert!(!shared.borrow().blocked.get(vm.name()).is_some_and(|b| b.contains(&jump)));
     }
 
     /// Two resources block apart: one stopping keeps the other's.

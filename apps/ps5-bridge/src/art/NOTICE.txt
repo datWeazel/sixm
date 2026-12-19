@@ -1,0 +1,6 @@
+font.bin   Barlow Condensed 600 and 700, and Bungee, converted to outlines. SIL Open Font License 1.1:
+           barlow-condensed-OFL.txt, bungee-OFL.txt.
+icons.bin  Icon and item drawings of the XEL framework 0.4.1, converted to outlines.
+signs.bin  Road sign drawings of XEL's xel_school, converted to outlines.
+           Both LGPL-3.0 (LGPL-3.0.txt, GPL-3.0.txt). Source: https://github.com/xel-framework/xel
+Converters: source/pclook-tools in the FasterMP PS5 package (fontgen.py, icongen.py, signgen.py).

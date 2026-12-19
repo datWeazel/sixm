@@ -147,7 +147,7 @@ type Pos = [f32; 3];
 /// the styles and modifiers applied to it at +0x44 (count) and +0x48
 /// (list), a sprite override at +0x128 (its hash at +8) and its handle at
 /// +0x140.
-const BLIP_POOL: usize = 0x7BC_6828;
+pub(crate) const BLIP_POOL: usize = 0x7BC_6828;
 
 fn read<T: Copy + Default>(at: usize) -> T {
     let mut out = T::default();

@@ -228,6 +228,10 @@ struct Plan {
     cache: Option<PathBuf>,
     options: BTreeMap<String, String>,
     runner: Option<(String, String)>,
+    /// VODKA: its own launcher, started with `--play`, so the game gets the
+    /// player's VODKA settings (resolution, upscaler, frame rate...). None when
+    /// a choice of ours would be lost that way.
+    quick_play: Option<PathBuf>,
 }
 fn neo_root(runner: &Path) -> Option<PathBuf> {
     let root = runner.parent()?.parent()?;
@@ -284,6 +288,8 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
         _ => None,
     };
     let mut options = active_id.map(|id| a.env(id)).unwrap_or_default();
+    // Folders the player chose in our settings (VODKA's Quick Play would drop them).
+    let own_folders = p.local_app_data.is_some() || p.data.is_some() || p.cache.is_some();
     if let Some(shaders) = path(p.shader_replace) {
         options.insert(
             "LARP_SHADER_REPLACE".into(),
@@ -379,6 +385,16 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
                     .map_or_else(|| d.join("cache"), |root| root.join("cache"))
             })
         });
+    // VODKA's launcher turns its settings into the game's start settings; started
+    // straight, vodka.exe gets none of them (4K, default upscaler). Hand over to it
+    // when it would start the same game with the same folders.
+    let ours = own_folders
+        || !options.is_empty()
+        || env_path("LARP_DATA_DIR").is_some()
+        || env_path("LARP_CACHE_DIR").is_some();
+    let quick_play = (family == Family::Vodka && !ours && mods == host_dir)
+        .then(|| runners::vodka_quick_play(&larp, &game, &mods, env_path("APPDATA").as_deref()))
+        .flatten();
     let version = active_id.map(|id| {
         (
             id.to_owned(),
@@ -399,6 +415,7 @@ fn plan(p: Profile, a: &Americas, local: &Path, found: &[Found]) -> Result<Plan,
         cache,
         options,
         runner: version,
+        quick_play,
     })
 }
 
@@ -812,6 +829,25 @@ fn act(selected: &Plan, what: Act) -> Result<(), String> {
     }
     let folder = selected.game.parent().ok_or("Missing game folder")?;
     let work = selected.larp.parent().ok_or("Missing runner folder")?;
+    if let Some(launcher) = &selected.quick_play {
+        let mut child = Command::new(launcher);
+        child
+            .current_dir(work)
+            .arg("--play")
+            .env("SIXM_RUNNER", selected.family.word())
+            .env(
+                "SIXM_HOST_LOG",
+                selected.local.join("larp/logs/sixm-host.log"),
+            );
+        child
+            .spawn()
+            .map_err(|e| format!("Could not start the VODKA launcher: {e}"))?;
+        say!(
+            "Started through the VODKA launcher (Quick Play), with your VODKA settings. Startup errors: {}",
+            selected.local.join("larp/logs/sixm-host.log").display()
+        );
+        return Ok(());
+    }
     let opts = selected
         .options
         .iter()
@@ -940,6 +976,84 @@ mod tests {
         assert!(!got.mods.exists());
         assert!(!got.data.unwrap().exists());
     }
+    /// Ticket 0056: started straight, vodka.exe got none of the VODKA launcher's
+    /// settings (4K instead of the player's 2560x1440). Quick Play is used only
+    /// when VODKA's saved settings start the same vodka.exe, game and mods folder
+    /// (PR 799 review: `--play` takes no paths).
+    #[test]
+    fn vodka_starts_through_its_own_launcher_only_when_its_settings_match() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("VODKA");
+        fs::create_dir_all(&dir).unwrap();
+        let vodka = dir.join("vodka.exe");
+        let launcher = dir.join("vodka-launcher.exe");
+        let mut big = vec![0u8; 70 * 1024];
+        fs::write(&vodka, &big).unwrap();
+        big.extend_from_slice(b"Reading the desktop shortcut\0--play\0Play VODKA");
+        fs::write(&launcher, &big).unwrap();
+        // Portable: its settings beside it, so the test never reads this PC's.
+        fs::write(dir.join("vodka-portable.txt"), "").unwrap();
+        let games = t.path().join("Game");
+        fs::create_dir_all(&games).unwrap();
+        let game = games.join("game_scarlett_master.exe");
+        fs::write(&game, []).unwrap();
+        let other = t.path().join("Other/game_scarlett_master.exe");
+        fs::create_dir_all(other.parent().unwrap()).unwrap();
+        fs::write(&other, []).unwrap();
+        let settings = |game_dir: &Path, mods: Option<&Path>| {
+            let mut paths = serde_json::json!({"larpExe": vodka, "gameDir": game_dir});
+            if let Some(m) = mods {
+                paths["modsDir"] = serde_json::json!(m);
+            }
+            fs::write(
+                dir.join("launcher-config.json"),
+                serde_json::json!({ "paths": paths }).to_string(),
+            )
+            .unwrap();
+        };
+        let a = Americas {
+            dir: t.path().into(),
+            config: Value::Null,
+            options: Value::Null,
+        };
+        let p = |game: &Path| Profile {
+            larp: Some(vodka.clone()),
+            game: Some(game.to_owned()),
+            ..Default::default()
+        };
+        let local = t.path().join("local");
+        let qp = |p: Profile| plan(p, &a, &local, &[]).unwrap().quick_play;
+        // No settings at all: nothing proves what --play would start.
+        assert_eq!(qp(p(&game)), None);
+        // Its settings start this game with mods beside vodka.exe, where we install.
+        settings(&games, None);
+        let got = plan(p(&game), &a, &local, &[]).unwrap();
+        assert_eq!(got.family, Family::Vodka);
+        assert_eq!(got.mods, dir.join("mods"));
+        assert_eq!(got.quick_play, Some(launcher.clone()));
+        // The player picked another game here: VODKA would start its saved one.
+        assert_eq!(qp(p(&other)), None);
+        // VODKA loads from an extra mods folder we don't install to.
+        settings(&games, Some(&t.path().join("Elsewhere")));
+        assert_eq!(qp(p(&game)), None);
+        // The player picked a mods folder here that VODKA's settings don't name.
+        settings(&games, None);
+        let picked = Profile {
+            mods: Some(t.path().join("Picked")),
+            ..p(&game)
+        };
+        assert_eq!(qp(picked), None);
+        // Our own data folder: VODKA's launcher would use its own.
+        let ours = Profile {
+            data: Some(t.path().join("D")),
+            ..p(&game)
+        };
+        assert_eq!(qp(ours), None);
+        // A launcher from before Quick Play.
+        fs::write(&launcher, vec![0u8; 70 * 1024]).unwrap();
+        assert_eq!(qp(p(&game)), None);
+    }
+
     #[test]
     fn larpcity_keeps_its_own_saves_and_gets_sixm_beside_bin() {
         let t = tempfile::tempdir().unwrap();

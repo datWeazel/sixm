@@ -85,6 +85,8 @@ mod names;
 
 mod registry;
 mod places;
+mod seats;
+mod spawns;
 mod areas;
 mod projection;
 mod doors;
@@ -705,6 +707,8 @@ struct Host {
     world: registry::World,
     projection: projection::Projection,
     places: places::Sampler,
+    seats: seats::Seats,
+    spawns: spawns::Spawns,
     running: BTreeMap<String, Running>,
     unknown_events: BTreeMap<u32, UnknownEventLog>,
     /// The running resources, for `call` between them.
@@ -775,10 +779,17 @@ fn bounded_file(resource: &Path, path: &str, remaining: usize, limit: &str) -> R
 fn legacy_bundle(bundle: &Bundle, manifest: &Manifest, named: bool) -> Option<Bundle> {
     const OLD_MODEL_BYTES: usize = 2 * 1024 * 1024;
     let models: usize = manifest.models.iter().filter_map(|p| bundle.files.get(p)).map(String::len).sum();
-    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+    let prefix = sixm_script::model_picture::SIDECAR_PREFIX;
+    let has_pictures = bundle.files.keys().any(|p| p.starts_with(prefix));
+    if bundle.size() <= larp_net::proto::LEGACY_BUNDLE && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 && !has_pictures {
         return None;
     }
     let mut files = bundle.files.clone();
+    files.retain(|p, _| !p.starts_with(prefix));
+    if has_pictures && models <= OLD_MODEL_BYTES && manifest.models.len() <= 8 {
+        let fallback = Bundle::new(&bundle.name, bundle.scripts.clone(), files.clone());
+        if fallback.size() <= larp_net::proto::LEGACY_BUNDLE { return Some(fallback); }
+    }
     let mut kept = sixm_script::content::Declared { maps: manifest.maps.clone(), models: Vec::new() };
     for p in &manifest.models {
         files.remove(p);
@@ -810,7 +821,10 @@ fn keyless_bundle(bundle: &Bundle, manifest: &Manifest) -> Option<Bundle> {
     let keys: std::collections::HashSet<_> = keyed.iter().map(|(_, key)| key.as_str()).collect();
     let mut files = bundle.files.clone();
     let mut kept = sixm_script::content::Declared { maps: Vec::new(), models: manifest.models.clone() };
-    for (p, _) in &keyed { files.remove(p); }
+    for (p, _) in &keyed {
+        files.remove(p);
+        files.remove(&sixm_script::model_picture::sidecar_for(p));
+    }
     kept.models.retain(|p| files.contains_key(p));
     for p in &manifest.maps {
         let Some(text) = files.get(p) else { continue };
@@ -849,7 +863,7 @@ fn client_bundle(
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
 ) -> Result<Bundle, String> {
-    client_bundle_picked(name, dir, manifest, fx, convars).map(|(bundle, _)| bundle)
+    client_bundle_picked(name, dir, manifest, fx, convars, &mut Vec::new()).map(|(bundle, _, _)| bundle)
 }
 
 /// [`client_bundle`], with the donors it picked for named models (name -> key): nothing is
@@ -860,9 +874,10 @@ fn client_bundle_picked(
     manifest: &Manifest,
     fx: Option<&fivem::Fx>,
     convars: &BTreeMap<String, String>,
-) -> Result<(Bundle, BTreeMap<String, u64>), String> {
+    warnings: &mut Vec<String>,
+) -> Result<(Bundle, BTreeMap<String, u64>, bool), String> {
     use sixm_script::nui;
-    let (models, names) = models::load(name, dir, manifest)?;
+    let (models, names, large_models) = models::load(name, dir, manifest, warnings)?;
     let mut files = maps::load(dir, manifest, &names)?;
     files.extend(models);
     if manifest.files.iter().chain(&manifest.client_scripts).chain(&manifest.ui_page)
@@ -880,6 +895,7 @@ fn client_bundle_picked(
             s.eq_ignore_ascii_case(nui::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::fivem::INDEX)
                 || s.eq_ignore_ascii_case(sixm_script::content::INDEX)
+                || s.to_ascii_lowercase().starts_with(sixm_script::model_picture::SIDECAR_PREFIX)
         })
     {
         return Err("reserved NUI metadata filename".into());
@@ -944,7 +960,7 @@ fn client_bundle_picked(
             larp_net::proto::MAX_BUNDLE / 1024
         ));
     }
-    Ok((bundle, names))
+    Ok((bundle, names, large_models))
 }
 
 // One reserved name, even on case-insensitive filesystems. A stale folder
@@ -1195,6 +1211,8 @@ impl Host {
             world: registry::World::default(),
             projection: Default::default(),
             places: Default::default(),
+            seats: Default::default(),
+            spawns: Default::default(),
             running: BTreeMap::new(),
             calls: Default::default(), unknown_events: BTreeMap::new(),
             later: Default::default(),
@@ -1345,6 +1363,8 @@ impl Host {
             self.joins.borrow_mut().sweep();
             self.send_player_data();
             self.sample_places();
+            self.sample_seats();
+            self.sample_objects();
             self.projection.tick(&self.handle,&self.world);
             self.doors.borrow_mut().send(&self.handle, None);
         }
@@ -1392,6 +1412,7 @@ impl Host {
                 let gone = self.player_data.borrow_mut().left(p.id, &p.key);
                 self.send(gone);
                 self.limits.borrow_mut().left(p.id);
+                self.seats.left(p.id);
             }
             In::Died { player, killer, weapon } => {
                 let p = player_json(&player, None, self.handle.zone(player.id), None, None);
@@ -1842,7 +1863,11 @@ impl Host {
             let files = store.scan(name, &dir, manifest.stream, manifest.stream_required)?;
             let publication = store.preflight(name, files)?;
             // The client's files, checked before anything runs.
-            let (bundle, picks) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public())?;
+            let mut model_warnings = Vec::new();
+            let (bundle, picks, large_models) = client_bundle_picked(name, &dir, &manifest, fx.as_ref(), &self.convars.public(), &mut model_warnings)?;
+            for warning in model_warnings {
+                self.say(format!("[{name}] warning: {warning}"));
+            }
             let log = self.log.clone();
             let vm = Vm::new(name, Limits::SERVER, move |l| log(l))?;
             vm.join(&self.calls);
@@ -1894,7 +1919,7 @@ impl Host {
             if has_client {
                 let legacy = legacy_bundle(&bundle, &manifest, !picks.is_empty());
                 let keyless = keyless_bundle(&bundle, &manifest);
-                self.handle.start_resource_variants(bundle, legacy, keyless);
+                self.handle.start_resource_for_packs(bundle, legacy, keyless, large_models);
             }
             Ok(Running {
                 db,
@@ -2069,7 +2094,9 @@ impl Host {
             let list: Vec<Json> = h.players().iter().map(|p| {
                 let mut j = player_json(p, h.player(p.id).and_then(|(_, pos)| pos), h.zone(p.id), h.fluxer(p.id), h.seat(p.id));
                 with_weapon(&mut j, h.weapon(p.id));
+                with_motion(&mut j, h.motion(p.id));
                 with_ping(&mut j, h.ping(p.id));
+                with_online(&mut j, h.online(p.id));
                 j
             }).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
@@ -2106,7 +2133,9 @@ impl Host {
             Some((p, pos)) => {
                 let mut j = player_json(&p, pos, h.zone(id), h.fluxer(id), h.seat(id));
                 with_weapon(&mut j, h.weapon(id));
+                with_motion(&mut j, h.motion(id));
                 with_ping(&mut j, h.ping(id));
+                with_online(&mut j, h.online(id));
                 sixm_script::to_lua(lua, &j)
             }
             None => Ok(Value::Nil),
@@ -2202,6 +2231,11 @@ impl Host {
         vm.function("", "objects", move |lua, ()| {
             let list: Vec<Json> = h.objects().iter().map(object_json).collect();
             sixm_script::to_lua(lua, &Json::Array(list))
+        })?;
+        let h = self.handle.clone();
+        vm.function("", "object", move |lua, id: u32| match h.object(id) {
+            Some(o) => sixm_script::to_lua(lua, &object_json(&o)),
+            None => Ok(Value::Nil),
         })?;
         let h = self.handle.clone();
         vm.function("", "set_zone", move |_, (id, zone): (u32, u32)| Ok(h.set_zone(id, zone)))?;
@@ -2543,6 +2577,28 @@ fn player_json(p: &PlayerInfo, pos: Option<[f32; 3]>, zone: Option<u32>, fluxer:
 fn with_ping(player: &mut Json, ping: Option<u32>) {
     if let Some(p) = ping {
         player["ping"] = Json::from(p);
+    }
+}
+
+/// `online`: whole seconds since the player was let in. Only `player` and
+/// `players` carry it.
+fn with_online(player: &mut Json, online: Option<std::time::Duration>) {
+    if let Some(d) = online {
+        player["online"] = Json::from(d.as_secs());
+    }
+}
+
+/// `heading` (degrees, 0 to 360) and `velocity` `{x, y, z}` (m/s): which way
+/// the player faces and how fast they move, their vehicle's in one, as their
+/// last state said. Absent before any. Only `player` and `players` carry them.
+fn with_motion(player: &mut Json, motion: Option<(f32, [f32; 3])>) {
+    if let Some((heading, [x, y, z])) = motion {
+        if heading.is_finite() {
+            player["heading"] = Json::from(f64::from(heading.rem_euclid(360.0)));
+        }
+        if x.is_finite() && y.is_finite() && z.is_finite() {
+            player["velocity"] = serde_json::json!({"x": x, "y": y, "z": z});
+        }
     }
 }
 

@@ -621,12 +621,15 @@ impl Voice {
         for (at, frame) in a.heard.try_iter().take(8) {
             if talk && now.saturating_duration_since(at) <= HOLD {
                 c.send_voice(self.seq, frame);
+                crate::host::talk::sent();
                 self.seq = self.seq.wrapping_add(1);
                 self.sent += 1;
             }
         }
         // shortcut: plays radio and phone voices plain; add the sound if the bridge wants it.
         for (id, seq, frame, at, _) in c.take_voice() {
+            if crate::host::talk::muted(id) { continue; } // M15b59: voice.mute
+            crate::host::talk::heard(id);
             self.heard += 1;
             let _ = a.play.try_send((id, seq, frame, at));
         }

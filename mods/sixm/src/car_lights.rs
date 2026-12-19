@@ -103,6 +103,19 @@ impl Holds {
         take(&mut self.engine, owner, Some(on));
     }
 
+    /// The parts `owner` holds now: each part's slot, while it is theirs.
+    fn of(&self, owner: &str) -> Lights {
+        fn mine<T: Copy>(slot: &Slot<T>, owner: &str) -> Option<T> {
+            slot.as_ref().filter(|(o, _)| o == owner).map(|(_, v)| *v)
+        }
+        Lights {
+            headlights: mine(&self.headlights, owner),
+            high_beams: mine(&self.high_beams, owner),
+            indicators: mine(&self.indicators, owner),
+            siren: mine(&self.siren, owner),
+        }
+    }
+
     fn release(&mut self, owner: &str) {
         drop_of(&mut self.headlights, owner);
         drop_of(&mut self.high_beams, owner);
@@ -490,6 +503,13 @@ pub fn ask_lights(m: &Mod, owner: &str, want: Lights) -> bool {
         driving.map(|seat| seat.veh),
         racing,
     )
+}
+
+/// `car.lights_held()`: the lights `owner` holds now. Empty once the hold
+/// ends: released, taken by another resource, or let go when the driver
+/// leaves the seat.
+pub fn held(owner: &str) -> Lights {
+    state().holds.of(owner)
 }
 
 fn claim_lights(
@@ -1032,6 +1052,25 @@ mod tests {
         assert!(claim_lights(&mut holds, "a", Lights::default(), None, true));
         assert!(holds.wanted().none());
         assert!(!allowed(None, false) && !allowed(Some(g(A)), true) && allowed(Some(g(A)), false));
+    }
+
+    /// What a resource holds reads back as its own parts only: another
+    /// resource's take of a part, a release and the end of a seat (all holds
+    /// cleared) leave nothing of it.
+    #[test]
+    fn a_resource_reads_back_only_the_parts_it_still_holds() {
+        let mut holds = Holds::default();
+        let mine = Lights { siren: Some(2), indicators: Some(IndicatorMode::Hazard), headlights: Some(true), ..Lights::default() };
+        assert!(claim_lights(&mut holds, "a", mine, Some(g(A)), false));
+        assert_eq!(holds.of("a"), mine);
+        assert_eq!(holds.of("b"), Lights::default());
+        assert!(claim_lights(&mut holds, "b", Lights { siren: Some(4), ..Lights::default() }, Some(g(A)), false));
+        assert_eq!(holds.of("a"), Lights { siren: None, ..mine }, "b took the siren");
+        assert!(claim_lights(&mut holds, "a", Lights::default(), Some(g(A)), false));
+        assert_eq!(holds.of("a"), Lights::default(), "released");
+        assert!(claim_lights(&mut holds, "a", mine, Some(g(A)), false));
+        holds = Holds::default(); // what `tick` does when the seat ends
+        assert_eq!(holds.of("a"), Lights::default());
     }
 
     #[test]

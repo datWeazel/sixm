@@ -44,7 +44,7 @@ class Convert(unittest.TestCase):
         for c in part["corners"]:
             self.assertAlmostEqual(sum(v * v for v in c[3:]), 1, places=4)
             self.assertEqual(sorted(abs(v) for v in c[3:]), [0, 0, 1])
-        # Every normal points out of the box (counter-clockwise faces, as OBJ keeps them).
+        # Generated normals still point out after emitting clockwise faces.
         for f in part["faces"]:
             a = part["corners"][f[0]]
             centre = [0, 0, 0.25]
@@ -54,10 +54,28 @@ class Convert(unittest.TestCase):
         tri = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 2\nvt 0 0\nf -3/1/1 -2/1/1 -1/1/1\n"
         part = load(convert(tri, "t", up="z", keep_origin=True)[0])
         self.assertEqual(part["corners"][0], [0, 0, 0, 0, 0, 1])
-        self.assertEqual(part["faces"], [[0, 1, 2]])
         flipped = load(convert(tri, "t", up="z", keep_origin=True, flip=True)[0])
         self.assertEqual(flipped["faces"], [[0, 1, 2]])
-        self.assertEqual(flipped["corners"][1][:3], [0, 1, 0])
+        self.assertEqual(part["corners"][1][:3], [1, 0, 0])
+        self.assertEqual(part["faces"], [[0, 2, 1]])
+        self.assertEqual(flipped["corners"][1][:3], [1, 0, 0])
+
+    def test_obj_unit_cube_exports_clockwise_by_default(self):
+        vertices = [(0,0,0), (1,0,0), (1,1,0), (0,1,0),
+                    (0,0,-1), (1,0,-1), (1,1,-1), (0,1,-1)]
+        obj = "\n".join(f"v {x} {y} {z}" for x, y, z in vertices) + "\n"
+        obj += "\n".join(line for line in BOX.splitlines() if line.startswith("f "))
+
+        def volume(part):
+            total = 0
+            for face in part["faces"]:
+                a, b, c = (part["corners"][i][:3] for i in face)
+                total += tool["dot"](a, tool["cross"](b, c))
+            return total / 6
+
+        for up in ("y", "z"):
+            self.assertAlmostEqual(volume(load(convert(obj, "cube", up=up)[0])), -1)
+            self.assertAlmostEqual(volume(load(convert(obj, "cube", up=up, flip=True)[0])), 1)
 
     def test_smooth_normals_on_a_shallow_fold(self):
         fold = "v 0 0 0\nv 1 0 0.1\nv 0 1 0\nv -1 0 0.1\nf 1 2 3\nf 1 3 4\n"
