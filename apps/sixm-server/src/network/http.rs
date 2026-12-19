@@ -6,22 +6,25 @@
 //! `webpki-roots` authorities: a certificate is always checked.
 
 use std::collections::HashSet;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::BodyExt;
 use hyper::Method;
-use hyper::body::Body as _;
-use hyper::header::{HOST, HeaderName, HeaderValue, LOCATION, USER_AGENT};
+use hyper::body::{Body as _, Frame, Incoming, SizeHint};
+use hyper::header::{HOST, HeaderMap, HeaderName, HeaderValue, LOCATION, USER_AGENT};
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::policy::{self, Host, Policy, Target, Url};
-use super::{Budget, Hold, STAGING};
+use super::{Budget, HEAD, Hold, LINK, counted};
 
 /// Redirects followed before giving up.
 pub const MAX_REDIRECTS: usize = 5;
@@ -90,6 +93,93 @@ impl Redirect {
     }
 }
 
+/// A request's body and its room in the budget, ours alone. `hyper` never
+/// has it: its connection reads it through a [`Body`], a piece at a time. So
+/// it is freed when we say, whatever the connection still has to send.
+struct Sent {
+    bytes: Bytes,
+    /// After the bytes: given back after they are freed.
+    _hold: Hold,
+}
+
+type Shared = Arc<Mutex<Option<Sent>>>;
+
+/// The owner's end of a [`Sent`]: dropping it frees the body.
+struct Owned(Shared, usize);
+
+impl Owned {
+    fn new(bytes: Bytes, hold: Hold) -> Owned {
+        let size = bytes.len();
+        let sent = (size > 0).then_some(Sent { bytes, _hold: hold });
+        Owned(Arc::new(Mutex::new(sent)), size)
+    }
+
+    /// Frees the body now. A connection still sending it sends no more.
+    fn free(&mut self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        self.1 = 0;
+    }
+
+    /// The body for one connection to send, from its start.
+    fn body(&self) -> Body {
+        Body {
+            from: self.0.clone(),
+            at: 0,
+            size: self.1,
+        }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        self.free()
+    }
+}
+
+/// The most of a request's body `hyper` is given at once, as a copy. It asks
+/// for more only while it has less than its `max_buf_size` waiting, so a
+/// connection never holds more than two pieces ([`LINK`] counts them).
+const PIECE: usize = HEAD;
+
+/// What `hyper` sends as a request's body: copies of a [`Sent`], piece by
+/// piece. Once the owner freed it, nothing more comes and nothing ends.
+pub struct Body {
+    from: Shared,
+    at: usize,
+    size: usize,
+}
+
+impl hyper::body::Body for Body {
+    type Data = Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+        if self.at == self.size {
+            return Poll::Ready(None);
+        }
+        let end = (self.at + PIECE).min(self.size);
+        let piece = match &*self.from.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(sent) => Bytes::copy_from_slice(&sent.bytes[self.at..end]),
+            // Freed: the reply is in and the rest is not sent. The
+            // connection goes on reading, and is closed after.
+            None => return Poll::Pending,
+        };
+        self.at = end;
+        Poll::Ready(Some(Ok(Frame::data(piece))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.at == self.size
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact((self.size - self.at) as u64)
+    }
+}
+
 #[derive(Debug)]
 pub struct Response {
     pub status: u16,
@@ -97,8 +187,50 @@ pub struct Response {
     /// with `, `.
     pub headers: Vec<(String, String)>,
     pub body: Bytes,
-    /// The body's bytes in the resource's budget, until it is handed over.
+    /// What the headers and the body take, until the script has them. The
+    /// last field: given back after they are freed. Held, never read.
+    #[allow(dead_code)]
     pub hold: Hold,
+}
+
+/// One connection with a reply's head on it, and its room in the budget.
+struct Link {
+    reply: hyper::Response<Incoming>,
+    conn: Conn,
+    /// LINK, for as long as the connection lives. The last field: given back
+    /// after the connection is freed.
+    hold: Hold,
+}
+
+/// `hyper`'s side of a connection: it reads and writes only while this is
+/// polled ([`drive`]), and owns the connection and every buffer on it. Never
+/// a task of its own: it is dropped with the request it serves. None once it
+/// ended.
+type Conn = Option<Pin<Box<dyn Future<Output = ()> + Send>>>;
+
+impl Link {
+    /// Ends the connection. Its room, for the next one.
+    fn end(self) -> Hold {
+        let Link { reply, conn, hold } = self;
+        drop((reply, conn));
+        hold
+    }
+}
+
+/// Runs `work`, and the connection it needs with it.
+async fn drive<T>(conn: &mut Conn, work: impl Future<Output = T>) -> T {
+    tokio::pin!(work);
+    loop {
+        let Some(c) = conn.as_mut() else {
+            return work.await;
+        };
+        tokio::select! {
+            biased;
+            r = &mut work => return r,
+            _ = c => {}
+        }
+        *conn = None;
+    }
 }
 
 /// The public authorities a certificate must come from.
@@ -135,6 +267,11 @@ impl Net {
         .with_root_certificates(roots)
         .with_no_client_auth();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        // No sessions kept to take up again: the tickets a host hands out
+        // would stay in memory past its connection, at a size the host
+        // picks, and no budget would count them. Every connection shakes
+        // hands in full.
+        tls.resumption = rustls::client::Resumption::disabled();
         Net {
             policy,
             tls: Arc::new(tls),
@@ -142,17 +279,21 @@ impl Net {
         }
     }
 
-    /// Runs `req` for `resource`, all of it within `limits.timeout`. `sent`
-    /// holds its bytes in `budget` until the last reply is in; then they are
-    /// given back, and its body is read once `budget` has room. Lines for the
-    /// owner's log go to `notes`: the first connection of a resource to a
-    /// host, and the first refusal.
+    /// Runs `req` for `resource`, all of it by `until`: the request's time
+    /// (`limits.timeout`) runs from its call, and it may have waited for a
+    /// free connection since. `sent` is its room in `budget`: LINK for its
+    /// connection, its body's length, and the rest for its head. Each part
+    /// is given back when what it counts is freed; the reply is read once
+    /// `budget` has room for it. Lines for the owner's log go to `notes`:
+    /// the first connection of a resource to a host, and the first refusal.
+    #[allow(clippy::too_many_arguments)]
     pub async fn perform(
         &self,
         resource: &str,
         req: Request,
         sent: Hold,
         limits: &Limits,
+        until: tokio::time::Instant,
         budget: &Budget,
         notes: &mut Vec<String>,
     ) -> Result<Response, String> {
@@ -163,7 +304,7 @@ impl Net {
             budget,
             room: &room,
         };
-        tokio::time::timeout(limits.timeout, self.follow(resource, req, sent, &at, notes))
+        tokio::time::timeout_at(until, self.follow(resource, req, sent, &at, notes))
             .await
             .unwrap_or_else(|_| {
                 Err(if room.load(Ordering::Relaxed) {
@@ -179,14 +320,24 @@ impl Net {
     async fn follow(
         &self,
         resource: &str,
-        mut req: Request,
+        req: Request,
         sent: Hold,
         at: &Reader<'_>,
         notes: &mut Vec<String>,
     ) -> Result<Response, String> {
+        // In this order: what is declared last is dropped first, the request
+        // before its room.
+        let mut sent = sent;
+        let mut req = req;
+        // One connection at a time: the next takes over the room of the last.
+        let mut room = sent.split(LINK);
+        let size = req.body.len();
+        let mut body = Owned::new(std::mem::take(&mut req.body), sent.split(size));
+        // What is left of `sent` is the head's, kept with `req`.
         let mut hops = 0;
         loop {
-            let reply = self.once(resource, &req, notes).await?;
+            let link = self.once(resource, &req, body.body(), room, notes).await?;
+            let reply = &link.reply;
             let code = reply.status().as_u16();
             let location = matches!(code, 301 | 302 | 303 | 307 | 308)
                 .then(|| {
@@ -198,7 +349,7 @@ impl Net {
                 })
                 .flatten();
             let Some(location) = location.filter(|_| req.redirect != Redirect::Manual) else {
-                return at.read(reply, sent).await;
+                return at.read(link, (req, sent), body).await;
             };
             if hops == MAX_REDIRECTS {
                 return Err(format!("more than {MAX_REDIRECTS} redirects"));
@@ -213,9 +364,9 @@ impl Net {
                     notes,
                     || format!("network: a redirect from {from} to {to} was not followed: another origin needs redirect = \"follow\""),
                 );
-                return at.read(reply, sent).await;
+                return at.read(link, (req, sent), body).await;
             }
-            drop(reply);
+            room = link.end();
             hops += 1;
             if !req.url.same_origin(&next) {
                 // Another host: what proves who we are stays with the first one.
@@ -230,7 +381,7 @@ impl Net {
                 || (matches!(code, 301 | 302) && req.method == Method::POST)
             {
                 req.method = Method::GET;
-                req.body = Bytes::new();
+                body.free();
                 req.headers
                     .retain(|(n, _)| !n.as_str().starts_with("content-"));
             }
@@ -242,12 +393,14 @@ impl Net {
         &self,
         resource: &str,
         req: &Request,
+        body: Body,
+        room: Hold,
         notes: &mut Vec<String>,
-    ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    ) -> Result<Link, String> {
         let target = &req.url.target;
         let tcp = self.dial(resource, &req.url, notes).await?;
         if !req.url.scheme.tls() {
-            return exchange(tcp, req).await;
+            return exchange(tcp, req, body, room).await;
         }
         let name = match &target.host {
             Host::Name(n) => {
@@ -260,7 +413,7 @@ impl Net {
             .connect(name, tcp)
             .await
             .map_err(|e| format!("TLS with {target}: {e}"))?;
-        exchange(tls, req).await
+        exchange(tls, req, body, room).await
     }
 
     /// A connection to `url`'s host for `resource`: checked, looked up once,
@@ -334,29 +487,38 @@ async fn connect(at: &[SocketAddr]) -> std::io::Result<tokio::net::TcpStream> {
     let mut last = std::io::Error::other("no address");
     for a in at {
         match tokio::net::TcpStream::connect(a).await {
-            Ok(s) => return Ok(s),
+            Ok(s) => {
+                // What we write is whole already (a request, a message):
+                // nothing is gained by holding a small piece back for more,
+                // and a piece held back waits for the other side to confirm
+                // the one before, which it may put off for 40 to 200 ms.
+                s.set_nodelay(true)?;
+                return Ok(s);
+            }
             Err(e) => last = e,
         }
     }
     Err(last)
 }
 
-async fn exchange<T>(io: T, req: &Request) -> Result<hyper::Response<hyper::body::Incoming>, String>
+/// Sends `req` on `io` and waits for the reply's head. `room` is the
+/// connection's (LINK), `io` included: it stays with it, error or not.
+async fn exchange<T>(io: T, req: &Request, body: Body, room: Hold) -> Result<Link, String>
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    // What it reads before the body is ours is held to STAGING, which the
-    // request counts.
+    // The limits LINK counts on. `writev`: the body's pieces are queued as
+    // they are, never copied again into the write buffer.
     let (mut send, conn) = hyper::client::conn::http1::Builder::new()
-        .max_buf_size(STAGING)
-        .max_header_size(STAGING)
+        .max_buf_size(HEAD)
+        .max_header_size(HEAD)
+        .writev(true)
         .handshake(TokioIo::new(io))
         .await
         .map_err(|e| format!("HTTP: {e}"))?;
-    // Ends with the request: when the reply is read or dropped.
-    tokio::spawn(async move {
+    let mut conn: Conn = Some(Box::pin(async move {
         let _ = conn.await;
-    });
+    }));
     let mut out = hyper::Request::builder()
         .method(req.method.clone())
         .uri(req.url.path.as_str())
@@ -367,12 +529,15 @@ where
     if !req.headers.iter().any(|(n, _)| n == USER_AGENT) {
         out = out.header(USER_AGENT, "FasterMP");
     }
-    let out = out
-        .body(Full::new(req.body.clone()))
-        .map_err(|e| format!("not a request: {e}"))?;
-    send.send_request(out)
+    let out = out.body(body).map_err(|e| format!("not a request: {e}"))?;
+    let reply = drive(&mut conn, send.send_request(out))
         .await
-        .map_err(|e| format!("HTTP: {e}"))
+        .map_err(|e| format!("HTTP: {e}"))?;
+    Ok(Link {
+        reply,
+        conn,
+        hold: room,
+    })
 }
 
 /// Reads replies into the resource's budget.
@@ -384,68 +549,127 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
-    /// The reply, once the budget has room for all its body may hold: its
-    /// length when given, else `response_bytes`. Room taken in one go, so
-    /// half-read replies can't hold it all while none can finish.
-    /// `sent` holds the request and its connection's STAGING. The request's
-    /// part is let go first: one waiting for room must not hold what the
-    /// others need. The rest stays for the head and the buffer.
+    /// The reply on `link`, read into room of its own. `asked` is the
+    /// request and its head's room, `sent` its body.
+    ///
+    /// Room is taken in one go for all the reply may become, before any of
+    /// it exists: its headers as the script gets them, and its body's length
+    /// when given, else `response_bytes`. In one go, so half-read replies
+    /// can't hold it all while none can finish.
+    ///
+    /// A request that has to wait for that room frees its body first, so it
+    /// holds nothing the others need but its connection: that is what the
+    /// start counted on (`Settings::policy`). The reply is in, so the body
+    /// did its work. Only a host that answered before it took all of it
+    /// misses the rest, which it showed it does not need for its answer.
     async fn read(
         &self,
-        reply: hyper::Response<hyper::body::Incoming>,
-        mut sent: Hold,
+        link: Link,
+        asked: (Request, Hold),
+        mut sent: Owned,
     ) -> Result<Response, String> {
-        sent.keep(STAGING);
+        drop(asked);
+        // In this order: what is named last is dropped first, the
+        // connection before its room.
+        let Link {
+            hold: _link,
+            reply,
+            mut conn,
+        } = link;
         let most = self.limits.response_bytes;
-        let size = match reply.body().size_hint().exact() {
+        let exact = reply.body().size_hint().exact();
+        let size = match exact {
             Some(n) if n > most as u64 => {
                 return Err(format!("the reply is larger than {most} bytes"));
             }
             Some(n) => n as usize,
             None => most,
         };
-        self.room.store(true, Ordering::Relaxed);
-        sent.merge(self.budget.take(size).await);
-        self.room.store(false, Ordering::Relaxed);
-        read(reply, most, sent).await
+        let (parts, mut body) = reply.into_parts();
+        let head = head_size(&parts.headers);
+        let mut hold = match self.budget.try_take(head + size) {
+            Some(hold) => hold,
+            None => {
+                sent.free();
+                self.room.store(true, Ordering::Relaxed);
+                let hold = self.budget.take(head + size).await;
+                self.room.store(false, Ordering::Relaxed);
+                hold
+            }
+        };
+        let status = parts.status.as_u16();
+        let headers = counted(|| headers(&parts.headers));
+        drop(parts);
+        // Each piece is copied into our buffer and let go at once: a piece
+        // keeps `hyper`'s whole read buffer alive, however small it is.
+        let mut got: Vec<u8> = counted(|| Vec::with_capacity(exact.map_or(0, |_| size)));
+        while let Some(frame) = drive(&mut conn, body.frame()).await {
+            let frame = frame.map_err(|e| format!("reading the reply: {e}"))?;
+            let Ok(data) = frame.into_data() else {
+                continue;
+            };
+            if data.len() > size - got.len() {
+                return Err(format!("the reply is larger than {most} bytes"));
+            }
+            let free = got.capacity() - got.len();
+            if free < data.len() {
+                // Doubles, but never past the room taken.
+                let more = (data.len() - free).max(got.capacity()).max(8 << 10);
+                let most = (got.capacity() + more).min(size);
+                counted(|| got.reserve_exact(most - got.len()));
+            }
+            got.extend_from_slice(&data);
+        }
+        drop((body, conn, sent));
+        counted(|| got.shrink_to_fit());
+        hold.keep(head + got.capacity());
+        Ok(Response {
+            status,
+            headers,
+            body: got.into(),
+            hold,
+        })
     }
 }
 
-async fn read(
-    reply: hyper::Response<hyper::body::Incoming>,
-    most: usize,
-    mut hold: Hold,
-) -> Result<Response, String> {
-    let status = reply.status().as_u16();
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for (n, v) in reply.headers() {
-        let v = String::from_utf8_lossy(v.as_bytes());
-        match headers.iter_mut().find(|(k, _)| k == n.as_str()) {
-            Some((_, all)) => {
-                all.push_str(", ");
-                all.push_str(&v);
-            }
-            None => headers.push((n.as_str().to_owned(), v.into_owned())),
-        }
-    }
-    let body = Limited::new(reply.into_body(), most)
-        .collect()
-        .await
-        .map_err(|e| {
-            if e.is::<http_body_util::LengthLimitError>() {
-                format!("the reply is larger than {most} bytes")
-            } else {
-                format!("reading the reply: {e}")
-            }
-        })?;
-    let body = body.to_bytes();
-    // What stays until the script has it: the headers and the body.
-    let head: usize = headers.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
-    hold.keep(head + body.len());
-    Ok(Response {
-        status,
-        headers,
-        body,
-        hold,
+/// What one header name and its value take in [`Response::headers`], past
+/// their text.
+const PAIR: usize = size_of::<(String, String)>();
+
+/// `value` as text: what isn't UTF-8 becomes U+FFFD, three bytes.
+fn text(value: &HeaderValue) -> impl Iterator<Item = &str> {
+    value.as_bytes().utf8_chunks().flat_map(|c| {
+        let bad = (!c.invalid().is_empty()).then_some("\u{FFFD}");
+        std::iter::once(c.valid()).chain(bad)
     })
+}
+
+/// The length of all `name`'s values, joined with `, `.
+fn joined(all: &HeaderMap, name: &HeaderName) -> usize {
+    let values = || all.get_all(name).iter();
+    let sum: usize = values().flat_map(text).map(str::len).sum();
+    sum + 2 * values().count().saturating_sub(1)
+}
+
+/// What [`headers`] will take for `all`, to the byte.
+fn head_size(all: &HeaderMap) -> usize {
+    all.keys()
+        .map(|n| PAIR + n.as_str().len() + joined(all, n))
+        .sum()
+}
+
+/// A reply's headers for the script, in buffers of exactly their size.
+fn headers(all: &HeaderMap) -> Vec<(String, String)> {
+    let mut list = Vec::with_capacity(all.keys_len());
+    for name in all.keys() {
+        let mut value = String::with_capacity(joined(all, name));
+        for (i, v) in all.get_all(name).iter().enumerate() {
+            if i > 0 {
+                value.push_str(", ");
+            }
+            text(v).for_each(|t| value.push_str(t));
+        }
+        list.push((name.as_str().to_owned(), value));
+    }
+    list
 }

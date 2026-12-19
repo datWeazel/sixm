@@ -67,8 +67,12 @@ pub struct Engine {
     tx: Vec<mpsc::Sender<Work>>,
     pub pending: Arc<std::sync::atomic::AtomicUsize>,
     settings: Arc<Settings>,
+    /// Said whenever an answer is ready for a script, so its callback need
+    /// not wait for the resources' next look.
+    wake: crate::network::Wake,
 }
 impl Engine {
+    pub fn wake(&self) -> &crate::network::Wake { &self.wake }
     pub fn new(root: PathBuf, mut settings: Settings) -> Self {
         if settings.enabled && let Some(url) = &settings.url {
             match pg::Postgres::new(url, settings.ca.as_deref()) {
@@ -94,6 +98,7 @@ impl Engine {
         let settings = Arc::new(settings);
         let mut tx = vec![];
         let closing = Arc::new(AtomicBool::new(false));
+        let wake = crate::network::Wake::default();
         let gates = maintenance::Gates::default();
         let daily = if settings.enabled && settings.daily_backup && !root.as_os_str().is_empty() {
             let (tx, rx) = mpsc::channel();
@@ -139,6 +144,7 @@ impl Engine {
             let root = root.clone();
             let backend = backend.clone();
             let count = pending.clone();
+            let wake = wake.clone();
             std::thread::spawn(move || {
                 let mut quarantined = std::collections::HashSet::<String>::new();
                 let mut pool = store::Pool::new();
@@ -197,6 +203,7 @@ impl Engine {
                                 eprintln!("database {}: {}", ticket.owner, reason);
                             }
                             let _ = ticket.reply.send(result);
+                            wake.now();
                             count.fetch_sub(1, Ordering::AcqRel);
                         }
                         #[cfg(test)]
@@ -216,6 +223,7 @@ impl Engine {
             });
         }
         Self {
+            wake,
             pending_writes: Default::default(),
             admitted: Default::default(),
             gates,

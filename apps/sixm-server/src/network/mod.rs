@@ -19,16 +19,54 @@ use std::time::Duration;
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-pub use script::Session;
+pub use script::{Session, share};
 
 /// Requests open at once on the whole server, all resources together.
-pub const MOST_OPEN: usize = 64;
+pub const MOST_OPEN: usize = 128;
 /// WebSockets open at once on the whole server, all resources together.
 pub const MOST_SOCKETS: usize = 64;
-/// What one connection may read before we know what it is: `hyper`'s buffer
-/// and a reply's head, `tungstenite`'s read buffer and its handshake (which
-/// it caps at 64 KiB itself). Counted in the budget from the start.
-pub const STAGING: usize = 64 << 10;
+/// The most the rates may be set to: what one resource was measured to get
+/// through with every answer back within a few milliseconds, to a local
+/// server that answers at once and with callbacks that do little. Above
+/// it the callbacks need more than their part of the resources' thread
+/// (a tenth), and answers wait.
+const MOST_REQUESTS: u64 = 5000;
+const MOST_MESSAGES: u64 = 20_000;
+/// The most a head may hold, either way: a request's headers from a script,
+/// and a reply's head (`hyper`'s `max_buf_size` and `max_header_size`; a
+/// WebSocket handshake's answer, which `tungstenite` caps at 65536 itself).
+pub const HEAD: usize = 64 << 10;
+/// What a request counts for its address (`policy::MAX_URL`), its first line
+/// and the headers we set ourselves, whatever their real length: a redirect
+/// may bring a longer address, and it must fit what was counted.
+pub const LINE: usize = 8 << 10;
+/// What `rustls` may hold for one connection, at its own limits: 64 KiB to
+/// send, the records being read (a buffer of at most 64 KiB, which may be
+/// twice that as it grows), 16 KiB read and not yet taken plus one read's
+/// worth, and the other side's certificates (a handshake message, at most
+/// 64 KiB). Counted for every connection, with TLS or not.
+const TLS: usize = 6 * HEAD;
+/// What a request's connection may hold apart from the request's body, counted
+/// for as long as the connection lives. These are `hyper`'s buffers at the
+/// limits we set, not measured:
+/// - read: its buffer holds at most HEAD, in an allocation of at most twice
+///   that, as it doubles when it grows. Up to three live at once: the buffer,
+///   and one each kept by the reply's head or a piece of the body on its way
+///   to us and the one we are copying.
+/// - written: the head as sent, at most HEAD + LINE in a buffer that doubles,
+///   and once more while the request is put together; and two pieces of the
+///   body, copies of at most HEAD each (`http::Body`).
+pub const LINK: usize = 6 * HEAD + 3 * (HEAD + LINE) + 2 * HEAD + TLS;
+/// What a reply's headers may take as the script gets them, past its body: a
+/// head of HEAD bytes where every byte becomes three (not UTF-8), and the
+/// list's own entries.
+const REPLY_HEAD: usize = 3 * HEAD + (8 << 10);
+/// What a message waiting to go out takes past its text: its place in the
+/// socket's queue (the message with its room, in blocks of 32). Counted, so
+/// that many short messages waiting are no more than was counted for them.
+pub const QUEUED: usize = 64;
+/// What a WebSocket reads from its connection in one go.
+pub const WS_READ: usize = 16 << 10;
 
 /// `[network]` as written in `server.toml`.
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -40,8 +78,12 @@ pub struct Settings {
     pub resources: BTreeMap<String, Vec<String>>,
     /// Requests one resource may have open at once.
     pub open: usize,
-    /// Requests one resource may start in a second.
+    /// Requests one resource may start in a second to hosts that are not
+    /// on the server's own network.
     pub per_second: u32,
+    /// Requests one resource may start in a second to local and private
+    /// addresses: the owner's own services, a core beside the server.
+    pub local_per_second: u32,
     /// The most a request may send: its headers and body.
     pub request_bytes: usize,
     /// The most of a reply's body taken.
@@ -53,14 +95,16 @@ pub struct Settings {
     pub sockets: usize,
     /// The most one WebSocket message may hold, sent or received.
     pub message_bytes: usize,
-    /// WebSocket messages one resource may send in a second, all its
-    /// sockets together.
+    /// WebSocket messages one resource may send in a second to hosts that
+    /// are not on the server's own network, all those sockets together.
     pub messages_per_second: u32,
+    /// The same for its sockets to local and private addresses.
+    pub local_messages_per_second: u32,
     /// Messages waiting to be sent on one WebSocket.
     pub send_queue: usize,
-    /// Bytes one resource may have waiting: requests not yet answered,
-    /// replies and messages not yet handed to its scripts, messages not yet
-    /// sent.
+    /// Bytes one resource may have in memory for the network: its open
+    /// connections and their requests, replies and messages not yet handed
+    /// to its scripts, messages not yet sent ([`Budget`]).
     pub queued_bytes: usize,
     /// The same for all resources together.
     pub server_queued_bytes: usize,
@@ -73,13 +117,15 @@ impl Default for Settings {
             resources: BTreeMap::new(),
             open: 16,
             per_second: 10,
+            local_per_second: 1000,
             request_bytes: 1 << 20,
             response_bytes: 4 << 20,
             timeout_ms: 30_000,
             sockets: 4,
             message_bytes: 64 << 10,
             messages_per_second: 50,
-            send_queue: 64,
+            local_messages_per_second: 10_000,
+            send_queue: 1024,
             queued_bytes: 32 << 20,
             server_queued_bytes: 256 << 20,
         }
@@ -97,7 +143,13 @@ impl Settings {
             }
         };
         range("open", self.open as u64, 1, MOST_OPEN as u64)?;
-        range("per_second", self.per_second.into(), 1, 1000)?;
+        range("per_second", self.per_second.into(), 1, MOST_REQUESTS)?;
+        range(
+            "local_per_second",
+            self.local_per_second.into(),
+            1,
+            MOST_REQUESTS,
+        )?;
         range("request_bytes", self.request_bytes as u64, 1024, 64 << 20)?;
         range("response_bytes", self.response_bytes as u64, 1024, 64 << 20)?;
         range("timeout_ms", self.timeout_ms, 1000, 300_000)?;
@@ -107,7 +159,13 @@ impl Settings {
             "messages_per_second",
             self.messages_per_second.into(),
             1,
-            1000,
+            MOST_MESSAGES,
+        )?;
+        range(
+            "local_messages_per_second",
+            self.local_messages_per_second.into(),
+            1,
+            MOST_MESSAGES,
         )?;
         range("send_queue", self.send_queue as u64, 1, 1024)?;
         range("queued_bytes", self.queued_bytes as u64, 64 << 10, 1 << 30)?;
@@ -117,40 +175,80 @@ impl Settings {
             64 << 10,
             4 << 30,
         )?;
-        // Every request waiting for room may hold its connection's STAGING,
-        // and every open socket what it may read next. With all of those
-        // held, the largest reply must still fit, or it could wait forever.
-        let need = |open: usize, sockets: usize| {
-            open * STAGING + sockets * self.reading() + self.largest()
-        };
-        let own = need(self.open, self.sockets);
+        // Only a reply or a message that came in waits for room. What it
+        // waits behind and can't push out: every request waiting the same way
+        // holds its connection (LINK, and nothing else: see `Reader::read`),
+        // every open socket its own. With all of those held, the largest
+        // must still fit, or it could wait forever.
+        let own = self.need(self.open, self.sockets);
         if self.queued_bytes < own {
             return Err(format!(
-                "[network] queued_bytes ({}) must be at least {own} for these limits: open × 65536, sockets × (2 × message_bytes + 65536), and the largest request or reply",
-                self.queued_bytes
+                "[network] queued_bytes ({}) must be at least {own} for these limits: open × {LINK}, sockets × {}, and the largest reply or message ({})",
+                self.queued_bytes,
+                self.socket(),
+                self.largest()
             ));
         }
-        let all = need(MOST_OPEN, MOST_SOCKETS).max(self.queued_bytes);
+        let all = self.need(MOST_OPEN, MOST_SOCKETS).max(self.queued_bytes) + self.scratch();
         if self.server_queued_bytes < all {
             return Err(format!(
-                "[network] server_queued_bytes ({}) must be at least queued_bytes and {all}: the server's {MOST_OPEN} requests and {MOST_SOCKETS} sockets, and the largest request or reply",
+                "[network] server_queued_bytes ({}) must be at least queued_bytes and {all}: the server's {MOST_OPEN} requests and {MOST_SOCKETS} sockets, the largest reply or message, and response_bytes more",
                 self.server_queued_bytes
             ));
         }
         policy::Policy::new(&self.allow, &self.resources)
     }
 
-    /// What an open socket holds to read its next message: one being put
-    /// together, the frame being read, and the read buffer.
-    fn reading(&self) -> usize {
-        2 * self.message_bytes + STAGING
+    /// The bytes requests may hold while they wait for a free connection:
+    /// one resource's, and all resources' together. It is what a budget
+    /// has past [`Settings::need`], and no more. A request that waits keeps
+    /// its bytes until a connection is free, and a connection is only free
+    /// once a reply found room. So what waits must leave that room: with
+    /// every connection and socket held and the line full, the largest
+    /// reply still fits, and nothing waits for ever.
+    fn line(&self) -> (usize, usize) {
+        let all = self.server_queued_bytes - self.scratch();
+        (
+            self.queued_bytes
+                .saturating_sub(self.need(self.open, self.sockets)),
+            all.saturating_sub(self.need(MOST_OPEN, MOST_SOCKETS)),
+        )
     }
 
-    /// The most one request, reply or message sent may take at once.
+    /// The least a budget must hold for `open` requests and `sockets`.
+    fn need(&self, open: usize, sockets: usize) -> usize {
+        open * LINK + sockets * self.socket() + self.largest()
+    }
+
+    /// What an open socket counts from `ws.connect` until it is gone:
+    /// `rustls`'s part, and `tungstenite`'s buffers at the limits we set, not
+    /// measured. While it opens, the handshake: the request as sent and the
+    /// answer as read, each in a buffer that doubles, and their parsed forms
+    /// (7 × HEAD). Then, the larger of the two:
+    /// - the read buffer: one frame (`message_bytes`), what the handshake
+    ///   read past its end (HEAD and a bit) and two reads, in an allocation
+    ///   that doubles: 2 × (message_bytes + HEAD + 4096 + 2 × WS_READ);
+    /// - a message in pieces being put together, in a buffer that doubles and
+    ///   is copied when it does: 3 × message_bytes;
+    /// - the write buffer: one message and a pong, doubling:
+    ///   2 × (message_bytes + 1024).
+    pub(crate) fn socket(&self) -> usize {
+        let talking = 7 * self.message_bytes + 2 * HEAD + 4 * WS_READ + (10 << 10);
+        TLS + talking.max(7 * HEAD)
+    }
+
+    /// The most one thing that waits for room may take at once: a reply with
+    /// its headers, or a message.
     fn largest(&self) -> usize {
-        (self.request_bytes + STAGING)
-            .max(self.response_bytes)
-            .max(2 * self.message_bytes)
+        (self.response_bytes + REPLY_HEAD).max(self.message_bytes)
+    }
+
+    /// Set aside from the server's bytes for the one copy that isn't counted
+    /// where it is made: a reply without a length is read into a buffer that
+    /// grows, and growing or trimming it may copy it. The network has one
+    /// thread and the copy never waits, so there is one at a time.
+    fn scratch(&self) -> usize {
+        self.response_bytes
     }
 
     fn limits(&self) -> http::Limits {
@@ -163,7 +261,6 @@ impl Settings {
     fn ws_limits(&self, beat: ws::Beat) -> ws::Limits {
         ws::Limits {
             message_bytes: self.message_bytes,
-            reading: self.reading(),
             timeout: Duration::from_millis(self.timeout_ms),
             beat,
         }
@@ -174,18 +271,45 @@ impl Settings {
 #[derive(Clone, Default)]
 pub struct Engine {
     on: Option<Arc<On>>,
+    wake: Wake,
+}
+
+/// How the network says that something is ready for a script: an answer, a
+/// refusal, or what a socket brought. Whoever runs the callbacks sets what
+/// it does (`set`); until then it does nothing. Called from any thread, and
+/// often: what is set must be cheap and must not wait.
+#[derive(Clone, Default)]
+pub struct Wake(Arc<std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>>);
+
+impl Wake {
+    /// Once: a second call changes nothing.
+    pub fn set(&self, wake: impl Fn() + Send + Sync + 'static) {
+        let _ = self.0.set(Box::new(wake));
+    }
+
+    pub fn now(&self) {
+        if let Some(wake) = self.0.get() {
+            wake();
+        }
+    }
 }
 
 struct On {
     net: Arc<http::Net>,
     settings: Settings,
-    /// Requests open on the whole server.
-    open: Arc<AtomicUsize>,
+    /// Requests open on the whole server: [`MOST_OPEN`] places, given in
+    /// the order they are asked for.
+    open: Arc<Semaphore>,
+    /// Bytes of requests that wait for a place, on the whole server
+    /// ([`Settings::line`]).
+    line: Arc<Semaphore>,
     /// WebSockets open on the whole server.
     sockets: Arc<AtomicUsize>,
     /// Bytes waiting on the whole server.
     queued: Arc<Semaphore>,
     beat: ws::Beat,
+    /// The engine's own: said whenever something is ready for a script.
+    wake: Wake,
     runtime: Option<tokio::runtime::Runtime>,
 }
 
@@ -213,37 +337,61 @@ impl Engine {
         self.on.is_some()
     }
 
+    /// Called whenever something is ready for a script, once set.
+    pub fn wake(&self) -> &Wake {
+        &self.wake
+    }
+
     fn with(settings: Settings, net: http::Net) -> Result<Engine, String> {
         Self::with_beat(settings, net, ws::Beat::default())
     }
 
     fn with_beat(settings: Settings, net: http::Net, beat: ws::Beat) -> Result<Engine, String> {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
+        let mut runtime = tokio::runtime::Builder::new_multi_thread();
+        runtime
             .worker_threads(1)
             .thread_name("sixm-network")
-            .enable_all()
-            .build()
-            .map_err(|e| format!("network: {e}"))?;
-        let queued = Arc::new(Semaphore::new(settings.server_queued_bytes));
+            .enable_all();
+        #[cfg(test)]
+        runtime.on_thread_start(measure::mine);
+        let runtime = runtime.build().map_err(|e| format!("network: {e}"))?;
+        let queued = Arc::new(Semaphore::new(
+            settings.server_queued_bytes - settings.scratch(),
+        ));
+        #[cfg(test)]
+        measure::watch(&queued, settings.server_queued_bytes - settings.scratch());
+        let wake = Wake::default();
         Ok(Engine {
+            wake: wake.clone(),
             on: Some(Arc::new(On {
+                wake,
                 net: Arc::new(net),
-                settings,
-                open: Default::default(),
+                open: Arc::new(Semaphore::new(MOST_OPEN)),
+                line: Arc::new(Semaphore::new(settings.line().1)),
                 sockets: Default::default(),
                 queued,
                 beat,
+                settings,
                 runtime: Some(runtime),
             })),
         })
     }
 }
 
-/// The bytes a resource has waiting between the network and its scripts,
-/// counted for it and for the whole server. Each part holds its bytes
-/// ([`Hold`]) until it is handed over or sent. What comes in waits for room,
-/// which slows the other side; what a script sends is refused when there is
-/// none.
+/// The bytes a resource's requests and sockets have in memory between the
+/// network and its scripts, counted for it and for the whole server.
+///
+/// One rule keeps the count true: a [`Hold`] belongs to what owns the bytes,
+/// is taken before they exist and at the most they may become, and is
+/// dropped with them, never on its own. A connection's buffers are counted
+/// by the task that owns the connection, for as long as it lives ([`LINK`],
+/// [`Settings::socket`]); a request's body by its one owner, the request,
+/// which lends the connection small copies ([`http::Body`]); a reply, a
+/// message and a message to send by the value that carries them
+/// ([`http::Response`], [`Paid`]).
+///
+/// What comes in waits for room, which slows the other side; what a script
+/// sends is refused when there is none.
 #[derive(Clone)]
 pub struct Budget {
     own: Arc<Semaphore>,
@@ -308,13 +456,20 @@ impl Hold {
         self.0.num_permits()
     }
 
-    /// Adds `other`'s bytes to these.
-    pub fn merge(&mut self, other: Hold) {
-        self.0.merge(other.0);
-        self.1.merge(other.1);
+    /// Takes `bytes` of these out, for a part with a life of its own.
+    pub fn split(&mut self, bytes: usize) -> Hold {
+        let part = |p: &mut OwnedSemaphorePermit| p.split(bytes).expect("no more than held");
+        Hold(part(&mut self.0), part(&mut self.1))
     }
 
-    /// Gives back all but `bytes`.
+    /// Adds `more` of the same budget.
+    pub fn merge(&mut self, more: Hold) {
+        self.0.merge(more.0);
+        self.1.merge(more.1);
+    }
+
+    /// Gives back all but `bytes`. Only for room taken for the most
+    /// something may become, once it is there and smaller.
     pub fn keep(&mut self, bytes: usize) {
         let extra = self.0.num_permits().saturating_sub(bytes);
         drop(self.0.split(extra));
@@ -322,6 +477,64 @@ impl Hold {
     }
 }
 
+/// The longest a line for a script or the owner's log may be: an error, a
+/// note. Those wait for their callback outside the budget, so they are
+/// bounded here instead: at most 256 answers, 256 refusals and 64 events a
+/// socket wait per resource, each with a line or two.
+pub const LINE_TEXT: usize = 512;
+
+/// `text`, cut to [`LINE_TEXT`].
+pub fn clip(mut text: String) -> String {
+    if text.len() > LINE_TEXT {
+        let mut end = LINE_TEXT;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+        text.shrink_to_fit();
+    }
+    text
+}
+
+/// Bytes and their room in the budget as one value. The fields drop in
+/// order: the bytes are freed, then the room is given back.
+#[derive(Debug)]
+pub struct Paid<T> {
+    what: T,
+    hold: Hold,
+}
+
+impl<T> Paid<T> {
+    /// `hold` is what `what` takes in memory, all of it.
+    pub fn new(what: T, hold: Hold) -> Paid<T> {
+        Paid { what, hold }
+    }
+
+    /// For handing the bytes on: drop the room only once they are gone.
+    pub fn open(self) -> (T, Hold) {
+        (self.what, self.hold)
+    }
+}
+
+impl<T> std::ops::Deref for Paid<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.what
+    }
+}
+
+/// Runs `f`, which makes room for something of a script's: a request's
+/// headers or body, a reply's, a message. In the tests, the allocator counts
+/// what it allocates apart from what the connections take themselves
+/// (`measure`). Nothing else.
+fn counted<T>(f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    let _mine = measure::Mine::on();
+    f()
+}
+
+#[cfg(test)]
+mod measure;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

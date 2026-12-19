@@ -154,8 +154,15 @@ fn perform(
         Arc::new(tokio::sync::Semaphore::new(1 << 30)),
         1 << 30,
     );
-    let sent = budget.try_take(0).unwrap();
-    let result = runtime.block_on(net.perform(resource, req, sent, limits, &budget, &mut notes));
+    // Its connection's, its body's, and the rest for its head.
+    let sent = budget
+        .try_take(super::LINK + req.body.len() + super::HEAD)
+        .unwrap();
+    let result = runtime.block_on(async {
+        let until = tokio::time::Instant::now() + limits.timeout;
+        net.perform(resource, req, sent, limits, until, &budget, &mut notes)
+            .await
+    });
     (result, notes)
 }
 
@@ -223,6 +230,27 @@ fn a_post_reaches_an_allowed_local_server_and_its_reply_comes_back_whole() {
         &limits(),
     );
     assert!(notes.is_empty(), "{notes:?}");
+}
+
+// Small pieces written one after another (a head and then its body under
+// TLS, two short WebSocket messages) must each leave at once. Held back
+// until the other side confirms the piece before, the second waits for a
+// confirmation that is itself held back: 40 ms on Linux, 200 on Windows.
+#[test]
+fn a_connection_sends_what_is_written_without_waiting() {
+    let s = site(|_| reply("200 OK", &[], "ok"));
+    let net = net(&[format!("127.0.0.1:{}", s.port)], &[]);
+    let url = super::policy::url(
+        &format!("http://127.0.0.1:{}/", s.port),
+        &[super::policy::Scheme::Http],
+    )
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let tcp = rt.block_on(net.dial("r", &url, &mut Vec::new())).unwrap();
+    assert!(tcp.nodelay().unwrap());
 }
 
 #[test]
@@ -735,7 +763,7 @@ fn refusals_bad_options_and_limits_come_back_as_status_0() {
     let settings = Settings {
         allow: vec![format!("127.0.0.1:{port}")],
         open: 1,
-        per_second: 1000,
+        local_per_second: 1000,
         request_bytes: 1024,
         ..Settings::default()
     };
@@ -778,15 +806,16 @@ fn refusals_bad_options_and_limits_come_back_as_status_0() {
             "{call}: {got}"
         );
     }
-    // One open at a time: the second is busy at once.
+    // One open at a time: the second waits for the first, and is not
+    // refused.
     let at = format!("http://127.0.0.1:{port}/");
     vm.load(
         "s",
         &format!("got = nil; http.request('{at}', function() end); http.request('{at}', {KEEP})"),
     )
     .unwrap();
-    let (got, _) = wait(&vm, &session);
-    assert!(got["e"].as_str().unwrap().contains("busy"), "{got}");
+    session.pump_until(&vm, Instant::now() + Duration::from_millis(50));
+    assert_eq!(vm.eval("return got").unwrap(), Json::Null);
     // Calling it off: no callback comes.
     session.stop();
     vm.load("s", "got = nil").unwrap();
@@ -796,20 +825,20 @@ fn refusals_bad_options_and_limits_come_back_as_status_0() {
     );
 }
 
-/// Small limits, so a few replies or messages fill the byte budget:
-/// `queued_bytes` is the least they allow, 608 KiB (4 requests and a socket
-/// reading, 4 × 64 KiB + 2 × 16 KiB + 64 KiB, and a reply of 256 KiB).
+/// Small limits, and `queued_bytes` the least they allow: the connections
+/// of 4 requests, a socket, and the largest reply.
 pub(super) fn tight(allow: Vec<String>) -> Settings {
-    Settings {
+    let mut s = Settings {
         allow,
         open: 4,
         sockets: 1,
         message_bytes: 16 << 10,
         request_bytes: 64 << 10,
-        response_bytes: 256 << 10,
-        queued_bytes: 608 << 10,
+        response_bytes: 1 << 20,
         ..Settings::default()
-    }
+    };
+    s.queued_bytes = s.need(s.open, s.sockets);
+    s
 }
 
 /// Pumps until the script's `got` has `n` entries or 5 s passed.
@@ -824,7 +853,7 @@ fn until_got(vm: &Vm, session: &super::Session, n: usize) -> Json {
 
 #[test]
 fn replies_wait_for_room_in_the_byte_budget_and_none_is_lost() {
-    let s = site(|_| reply("200 OK", &[], &"x".repeat(200_000)));
+    let s = site(|_| reply("200 OK", &[], &"x".repeat(1_000_000)));
     let vm = vm("r");
     let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
         .bind(&vm)
@@ -840,18 +869,57 @@ fn replies_wait_for_room_in_the_byte_budget_and_none_is_lost() {
         ),
     )
     .unwrap();
-    // Nobody pumps: one reply fits, the others wait to be read.
-    std::thread::sleep(Duration::from_millis(300));
+    // Nobody pumps. With four connections open there is room for two
+    // replies: the others wait until a connection is gone.
+    std::thread::sleep(Duration::from_millis(500));
     let (own, all) = session.held();
-    assert!(own >= 200_000, "{own}");
-    // The server's count has the replies read; the resource's also what is
-    // set aside for the ones waiting.
-    assert!(all > 0 && all <= own, "{all}");
+    // All read by now, each counted as it waits for its script, and no
+    // connection left.
+    assert!((4_000_000..4_010_000).contains(&own), "{own}");
+    assert_eq!(all, own);
     assert_eq!(
         until_got(&vm, &session, 4),
-        json!(["200:200000", "200:200000", "200:200000", "200:200000"])
+        json!(["200:1000000", "200:1000000", "200:1000000", "200:1000000"])
     );
     assert_eq!(session.held(), (0, 0), "handed over, given back");
+}
+
+#[test]
+fn a_reply_that_does_not_fit_waits_until_the_script_takes_one() {
+    let s = site(|_| reply("200 OK", &[], &"x".repeat(4_000_000)));
+    let vm = vm("r");
+    let mut settings = tight(vec![format!("127.0.0.1:{}", s.port)]);
+    settings.response_bytes = 4 << 20;
+    // The least for these limits: with the other connections open, room
+    // for one such reply.
+    settings.queued_bytes = settings.need(settings.open, settings.sockets);
+    let budget = settings.queued_bytes;
+    let session = engine(settings).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "got = {{}}
+            for i = 1, 4 do
+                http.request('http://127.0.0.1:{}/', function(s, b) table.insert(got, s .. ':' .. #b) end)
+            end",
+            s.port
+        ),
+    )
+    .unwrap();
+    // Nobody pumps: one is read and waits for the script. The others wait
+    // for room, for as long as nobody does; the first in line is given what
+    // is free in the meantime, so all of the budget shows as held.
+    std::thread::sleep(Duration::from_millis(700));
+    for _ in 0..2 {
+        assert_eq!(session.held().0, budget);
+        assert_eq!(vm.eval("return #got").unwrap(), json!(0));
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(
+        until_got(&vm, &session, 4),
+        json!(["200:4000000", "200:4000000", "200:4000000", "200:4000000"])
+    );
+    assert_eq!(session.held(), (0, 0));
 }
 
 #[test]
@@ -861,9 +929,9 @@ fn requests_that_fill_the_byte_budget_still_get_their_replies() {
     let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
         .bind(&vm)
         .unwrap();
-    // Four bodies of 60000 bytes, and what each connection may read at once,
-    // leave less than one reply needs: it only fits once the requests let go
-    // of their own bytes.
+    // Four bodies of 60000 bytes and their connections are counted while
+    // they are sent. Each lets go of its request before it waits for room
+    // for its reply.
     vm.load(
         "s",
         &format!(
@@ -908,12 +976,258 @@ fn reply_headers_count_in_the_byte_budget() {
 }
 
 #[test]
+fn what_a_script_gives_is_refused_before_it_is_copied_or_kept() {
+    let port = silent();
+    let vm = vm("r");
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{port}")],
+        local_per_second: 1000,
+        ..Settings::default()
+    };
+    let session = engine(settings).bind(&vm).unwrap();
+    for (call, why, most) in [
+        // Headers have a limit of their own, below request_bytes.
+        (
+            "headers = { a = string.rep('x', 70000) }",
+            "http.request: the headers are larger than 65536 bytes",
+            100,
+        ),
+        // An error keeps a few words of the script's own text, never all.
+        ("method = string.rep('M', 100000)", "is not a method", 200),
+        (
+            "headers = { [string.rep('n', 50000) .. '('] = 'x' }",
+            "is not a header name",
+            200,
+        ),
+        ("redirect = string.rep('r', 100000)", "redirect is", 200),
+    ] {
+        vm.load(
+            "s",
+            &format!(
+                "got = nil http.request({{ url = 'http://127.0.0.1:{port}/', {call} }}, {KEEP})"
+            ),
+        )
+        .unwrap();
+        let (got, _) = wait(&vm, &session);
+        let e = got["e"].as_str().unwrap();
+        assert!(e.contains(why) && e.len() < most, "{call}: {e}");
+        assert_eq!(session.held(), (0, 0), "{call}");
+    }
+}
+
+#[test]
+fn a_request_body_stays_counted_while_its_connection_holds_it() {
+    // Answers before it has read the body, never reads it, and stops half
+    // way through its own: the connection keeps the request's body.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf");
+            held.push(stream);
+        }
+    });
+    const BODY: usize = 24 << 20;
+    let vm = vm("r");
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{port}")],
+        request_bytes: 32 << 20,
+        queued_bytes: 64 << 20,
+        ..Settings::default()
+    };
+    let session = engine(settings).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "http.request({{ url = 'http://127.0.0.1:{port}/', method = 'POST', body = string.rep('b', {BODY}) }},
+                function() end)"
+        ),
+    )
+    .unwrap();
+    // More than the two ends' socket buffers take: most of it can't be sent.
+    std::thread::sleep(Duration::from_millis(500));
+    let (own, all) = session.held();
+    assert!(own >= BODY && all >= BODY, "{own} {all}");
+    session.stop();
+    let start = Instant::now();
+    while session.held() != (0, 0) && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.held(), (0, 0), "stopping gives everything back");
+}
+
+/// A host that answers at once with 1000000 bytes and never reads the
+/// request's body.
+fn early() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(&reply("200 OK", &[], &"e".repeat(1_000_000)));
+            held.push(stream);
+        }
+    });
+    port
+}
+
+const EARLY_BODY: usize = 6 << 20;
+
+fn early_settings(allow: Vec<String>) -> Settings {
+    Settings {
+        request_bytes: 8 << 20,
+        ..tight(allow)
+    }
+}
+
+fn post_early(vm: &Vm, port: u16) {
+    vm.load(
+        "early",
+        &format!(
+            "http.request({{ url = 'http://127.0.0.1:{port}/', method = 'POST', body = string.rep('b', {EARLY_BODY}) }},
+                function(s, b, h, e) table.insert(got, s .. ':' .. (b and #b or tostring(e))) end)"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_host_that_answers_before_it_took_the_body_gets_its_reply_read() {
+    let port = early();
+    let vm = vm("r");
+    let mut settings = early_settings(vec![format!("127.0.0.1:{port}")]);
+    settings.queued_bytes = 16 << 20;
+    let session = engine(settings).bind(&vm).unwrap();
+    vm.load("s", "got = {}").unwrap();
+    post_early(&vm, port);
+    assert_eq!(until_got(&vm, &session, 1), json!(["200:1000000"]));
+    assert_eq!(session.held(), (0, 0));
+}
+
+#[test]
+fn a_host_that_answers_early_waits_for_room_like_any_other() {
+    let s = site(|_| reply("200 OK", &[], &"x".repeat(1_000_000)));
+    let port = early();
+    let vm = vm("r");
+    let mut settings = early_settings(vec![
+        format!("127.0.0.1:{}", s.port),
+        format!("127.0.0.1:{port}"),
+    ]);
+    // Three replies waiting for the script, the request with its body and
+    // its connection, and half a reply more: the fourth reply does not fit
+    // while its request's body is there.
+    settings.queued_bytes = 3 * 1_000_200 + super::LINK + super::LINE + EARLY_BODY + 500_000;
+    let session = engine(settings).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "got = {{}}
+            for i = 1, 3 do
+                http.request('http://127.0.0.1:{}/', function(s, b) table.insert(got, s .. ':' .. #b) end)
+            end",
+            s.port
+        ),
+    )
+    .unwrap();
+    // Nobody pumps: the three are read and wait, their connections gone.
+    let start = Instant::now();
+    while !(3_000_000..3_001_000).contains(&session.held().0)
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    post_early(&vm, port);
+    // Still nobody pumps. The body is let go, and the reply fits.
+    let start = Instant::now();
+    while !(4_000_000..4_002_000).contains(&session.held().0)
+        && start.elapsed() < Duration::from_secs(5)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let (own, _) = session.held();
+    assert!((4_000_000..4_002_000).contains(&own), "{own}");
+    assert_eq!(
+        until_got(&vm, &session, 4),
+        json!(["200:1000000", "200:1000000", "200:1000000", "200:1000000"])
+    );
+    assert_eq!(session.held(), (0, 0));
+}
+
+#[test]
+fn a_reply_without_a_length_counts_what_it_holds_once_read() {
+    let s = site(|_| {
+        let mut out = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..50 {
+            out.extend_from_slice(format!("64\r\n{}\r\n", "x".repeat(100)).as_bytes());
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    });
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "got = {{}}
+            http.request('http://127.0.0.1:{}/', function(s, b) table.insert(got, #b) end)",
+            s.port
+        ),
+    )
+    .unwrap();
+    // Nobody pumps. Room for `response_bytes` was taken to read it; what
+    // waits for the script is its 5000 bytes and a header.
+    std::thread::sleep(Duration::from_millis(300));
+    let (own, _) = session.held();
+    assert!((5000..5200).contains(&own), "{own}");
+    assert_eq!(until_got(&vm, &session, 1), json!([5000]));
+    assert_eq!(session.held(), (0, 0));
+}
+
+#[test]
+fn reply_headers_are_counted_as_the_script_gets_them() {
+    // 40000 bytes that are not UTF-8: three bytes each for the script.
+    let s = site(|_| {
+        let mut out =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\nX-Raw: ".to_vec();
+        out.extend(std::iter::repeat_n(0xFF, 40_000));
+        out.extend_from_slice(b"\r\n\r\nok");
+        out
+    });
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", s.port)]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "got = {{}}
+            http.request('http://127.0.0.1:{}/', function(s, b, h) table.insert(got, #h['x-raw']) end)",
+            s.port
+        ),
+    )
+    .unwrap();
+    // Nobody pumps: the reply waits for its script.
+    std::thread::sleep(Duration::from_millis(300));
+    let (own, _) = session.held();
+    assert!(own >= 120_000, "{own}");
+    assert_eq!(until_got(&vm, &session, 1), json!([120000]));
+    assert_eq!(session.held(), (0, 0));
+}
+
+#[test]
 fn a_resource_starts_at_most_per_second_requests_a_second() {
     let port = silent();
     let vm = vm("panel");
     let settings = Settings {
         allow: vec![format!("127.0.0.1:{port}")],
-        per_second: 2,
+        local_per_second: 2,
         ..Settings::default()
     };
     let session = engine(settings).bind(&vm).unwrap();
@@ -928,25 +1242,674 @@ fn a_resource_starts_at_most_per_second_requests_a_second() {
         got["e"]
             .as_str()
             .unwrap()
-            .contains("rate limited: more than 2 requests a second"),
+            .contains("rate limited: more than 2 requests a second ([network] local_per_second)"),
         "{got}"
     );
 }
 
 #[test]
+fn the_servers_own_network_and_other_hosts_each_have_their_rate() {
+    let s = site(|_| reply("200 OK", &[], "ok"));
+    let vm = vm("r");
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{}", s.port)],
+        per_second: 2,
+        local_per_second: 5,
+        ..Settings::default()
+    };
+    let session = engine(settings).bind(&vm).unwrap();
+    // Four to a public host (not allowed, so nothing leaves), seven to the
+    // local one: neither takes from the other's rate.
+    vm.load(
+        "s",
+        &format!(
+            "there, here = {{}}, {{}}
+            for i = 1, 4 do
+                http.request('https://elsewhere.example/', function(s, b, h, e) table.insert(there, e) end)
+            end
+            for i = 1, 7 do
+                http.request('http://127.0.0.1:{}/', function(s, b, h, e) table.insert(here, e or 'ok') end)
+            end",
+            s.port
+        ),
+    )
+    .unwrap();
+    let start = Instant::now();
+    let list = |name: &str| match vm.eval(&format!("return {name}")).unwrap() {
+        Json::Array(a) => a.iter().map(|v| v.as_str().unwrap().to_owned()).collect(),
+        _ => Vec::<String>::new(),
+    };
+    while list("there").len() + list("here").len() < 11 && start.elapsed() < Duration::from_secs(5)
+    {
+        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let limited = |all: &[String], what: &str| all.iter().filter(|e| e.contains(what)).count();
+    let (there, here) = (list("there"), list("here"));
+    assert_eq!(there.len(), 4, "{there:?}");
+    assert_eq!(
+        limited(
+            &there,
+            "more than 2 requests a second ([network] per_second)"
+        ),
+        2,
+        "{there:?}"
+    );
+    assert_eq!(limited(&here, "ok"), 5, "{here:?}");
+    assert_eq!(
+        limited(
+            &here,
+            "more than 5 requests a second ([network] local_per_second)"
+        ),
+        2,
+        "{here:?}"
+    );
+}
+
+/// A site that answers `ok`, and a resource free to ask it `open` at once.
+fn asking(open: usize) -> (Site, Settings) {
+    let s = site(|_| reply("200 OK", &[], "ok"));
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{}", s.port)],
+        open,
+        local_per_second: 1000,
+        queued_bytes: 128 << 20,
+        ..Settings::default()
+    };
+    (s, settings)
+}
+
+/// `got` is every callback's status, in the order they ran.
+const STATUS: &str = "got = {} function note(s) table.insert(got, s) end";
+
+fn statuses(vm: &Vm) -> Vec<u64> {
+    match vm.eval("return got").unwrap() {
+        Json::Array(a) => a.iter().map(|v| v.as_u64().unwrap()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Counts what `engine` says is ready for a script. The function it gives
+/// waits until `n` were: an answer is ready when the engine says so, not
+/// when the site was asked.
+fn ready(engine: &Engine) -> impl Fn(usize) + use<> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = Arc::new(AtomicUsize::new(0));
+    let seen = count.clone();
+    engine.wake().set(move || {
+        seen.fetch_add(1, Ordering::SeqCst);
+    });
+    move |n| {
+        let start = Instant::now();
+        while count.load(Ordering::SeqCst) < n && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(count.load(Ordering::SeqCst) >= n, "{n} ready");
+    }
+}
+
+#[test]
+fn every_answer_that_is_ready_is_delivered_while_there_is_time() {
+    let (s, settings) = asking(64);
+    let vm = vm("r");
+    let engine = engine(settings);
+    let ready = ready(&engine);
+    let session = engine.bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{STATUS} for i = 1, 40 do http.request('http://127.0.0.1:{}/', note) end",
+            s.port
+        ),
+    )
+    .unwrap();
+    // All forty are in; nobody pumped.
+    ready(40);
+    // One turn with time enough for all of them: no count cuts it short.
+    session.pump_until(&vm, Instant::now() + Duration::from_millis(500));
+    assert_eq!(statuses(&vm), vec![200; 40]);
+}
+
+#[test]
+fn an_answer_that_waits_for_its_callback_is_not_an_open_request() {
+    let (s, settings) = asking(1);
+    let vm = vm("r");
+    let engine = engine(settings);
+    let ready = ready(&engine);
+    let session = engine.bind(&vm).unwrap();
+    let ask = format!("http.request('http://127.0.0.1:{}/', note)", s.port);
+    vm.load("s", &format!("{STATUS} {ask}")).unwrap();
+    // Answered, and its callback has not run: the connection is gone, so
+    // the next request is not one too many.
+    ready(1);
+    vm.load("again", &ask).unwrap();
+    let start = Instant::now();
+    while statuses(&vm).len() < 2 && start.elapsed() < Duration::from_secs(5) {
+        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(statuses(&vm), [200, 200]);
+}
+
+#[test]
+fn refusals_never_go_before_an_answer_that_is_ready() {
+    let (s, settings) = asking(1);
+    let vm = vm("r");
+    let engine = engine(settings);
+    let ready = ready(&engine);
+    let session = engine.bind(&vm).unwrap();
+    // A hundred refusals (a method that is never sent), then a request that
+    // is answered.
+    vm.load(
+        "s",
+        &format!(
+            "{STATUS}
+            local at = 'http://127.0.0.1:{}/'
+            for i = 1, 100 do http.request({{ url = at, method = 'CONNECT' }}, note) end
+            http.request(at, note)",
+            s.port
+        ),
+    )
+    .unwrap();
+    // A hundred refusals and the answer.
+    ready(101);
+    session.pump_until(&vm, Instant::now() + Duration::from_millis(500));
+    let got = statuses(&vm);
+    assert_eq!(got.len(), 101, "{got:?}");
+    assert_eq!(got[0], 200, "the answer first: {got:?}");
+    assert!(got[1..].iter().all(|s| *s == 0), "{got:?}");
+}
+
+#[test]
+fn refusals_that_wait_do_not_keep_a_request_from_starting() {
+    let (s, settings) = asking(1);
+    let vm = vm("r");
+    let session = engine(settings).bind(&vm).unwrap();
+    // As many refusals as may wait, and nobody runs their callbacks. A
+    // request that can start still does. One more refusal is the script's
+    // error.
+    let at = format!("http://127.0.0.1:{}/", s.port);
+    vm.load(
+        "s",
+        &format!(
+            "{STATUS}
+            for i = 1, 256 do http.request({{ url = '{at}', method = 'CONNECT' }}, function() end) end
+            http.request('{at}', note)"
+        ),
+    )
+    .unwrap();
+    let e = vm
+        .load(
+            "more",
+            &format!("http.request({{ url = '{at}', method = 'CONNECT' }}, function() end)"),
+        )
+        .unwrap_err();
+    assert!(e.contains("256 callbacks are waiting already"), "{e}");
+    let start = Instant::now();
+    while statuses(&vm).is_empty() && start.elapsed() < Duration::from_secs(5) {
+        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(statuses(&vm), [200]);
+}
+
+#[test]
+fn a_refusal_earned_in_a_callback_comes_in_a_later_turn() {
+    let (s, settings) = asking(1);
+    let vm = vm("r");
+    let session = engine(settings).bind(&vm).unwrap();
+    // Each refusal asks again from its callback: never done.
+    vm.load(
+        "s",
+        &format!(
+            "{STATUS}
+            local function again(s)
+                note(s)
+                http.request({{ url = 'http://127.0.0.1:{}/', method = 'CONNECT' }}, again)
+            end
+            for i = 1, 3 do again(0) end",
+            s.port
+        ),
+    )
+    .unwrap();
+    assert_eq!(statuses(&vm).len(), 3);
+    // One turn runs the three there are and comes back, with time left.
+    let start = Instant::now();
+    let (_, more, _) = session.pump(&vm, start + Duration::from_secs(2));
+    assert!(
+        !more && start.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(statuses(&vm).len(), 6);
+    session.pump(&vm, Instant::now() + Duration::from_secs(2));
+    assert_eq!(statuses(&vm).len(), 9);
+}
+
+#[test]
+fn the_engine_says_when_something_is_ready_for_a_script() {
+    let (s, settings) = asking(4);
+    let p = super::ws_tests::peer(None);
+    let mut settings = settings;
+    settings.allow.push(format!("127.0.0.1:{}", p.port));
+    let engine = engine(settings);
+    let woken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = woken.clone();
+    engine.wake().set(move || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    });
+    let seen = || woken.load(std::sync::atomic::Ordering::SeqCst);
+    let until = |least: usize| {
+        let start = Instant::now();
+        while seen() < least && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        seen()
+    };
+    let vm = vm("r");
+    let session = engine.bind(&vm).unwrap();
+    // A reply that came in: said once, without anybody asking.
+    vm.load(
+        "s",
+        &format!(
+            "{STATUS} http.request('http://127.0.0.1:{}/', note)",
+            s.port
+        ),
+    )
+    .unwrap();
+    assert_eq!(until(1), 1);
+    // A refusal is ready at once.
+    vm.load(
+        "refused",
+        "http.request({ url = 'http://127.0.0.1:1/', method = 'CONNECT' }, note)",
+    )
+    .unwrap();
+    assert_eq!(until(2), 2);
+    session.pump_until(&vm, Instant::now() + Duration::from_millis(100));
+    assert_eq!(statuses(&vm), [200, 0]);
+    // A socket that opened, and a message on it.
+    let before = seen();
+    vm.load(
+        "ws",
+        &format!(
+            "sock = ws.connect('ws://127.0.0.1:{}/echo', {{
+                open = function() note(1) sock.send('hi') end,
+                message = function() note(2) end,
+            }})",
+            p.port
+        ),
+    )
+    .unwrap();
+    assert!(until(before + 1) > before);
+    // Counted before `open` runs and sends: the echo may be back at once.
+    let before = seen();
+    session.pump_until(&vm, Instant::now() + Duration::from_millis(100));
+    assert!(until(before + 1) > before, "the echo");
+    session.pump_until(&vm, Instant::now() + Duration::from_millis(100));
+    assert_eq!(statuses(&vm), [200, 0, 1, 2]);
+}
+
+#[test]
+fn busy_resources_share_the_time_and_an_idle_one_takes_none() {
+    // One turn of 60 ms for three resources with thirty answers each,
+    // whose callbacks work for about 1 ms: twenty each. A turn in which
+    // fewer than fifty ran is one this machine took time from, and shows
+    // nothing: then once more.
+    for attempt in 1.. {
+        let (s, settings) = asking(64);
+        let engine = engine(settings);
+        let ready = ready(&engine);
+        let script = format!(
+            "{STATUS}
+            local function slow(s) local t = now() while now() - t < 0.001 do end note(s) end
+            for i = 1, 30 do http.request('http://127.0.0.1:{}/', slow) end",
+            s.port
+        );
+        let vms: Vec<Vm> = ["a", "b", "c", "idle"].iter().map(|n| vm(n)).collect();
+        let sessions: Vec<_> = vms.iter().map(|vm| engine.bind(vm).unwrap()).collect();
+        for vm in &vms[..3] {
+            vm.load("s", &script).unwrap();
+        }
+        vms[3].load("s", STATUS).unwrap();
+        // Every answer is in before anyone looks.
+        ready(90);
+        let all = || sessions.iter().zip(&vms).map(|(s, vm)| ("r", s, vm));
+        let done = || -> Vec<usize> { vms.iter().map(|vm| statuses(vm).len()).collect() };
+        let more = super::script::share(all(), Duration::from_millis(60)).more;
+        assert!(more, "not all of it fits");
+        let ran = done();
+        let whole = ran.iter().sum::<usize>() >= 50;
+        if !whole && attempt < 5 {
+            continue;
+        }
+        // Each had its part: one after another, the first would have run
+        // all thirty of its own and the last none.
+        let least = if whole { 10 } else { 1 };
+        assert!(ran[..3].iter().all(|n| (least..30).contains(n)), "{ran:?}");
+        assert_eq!(ran[3], 0);
+        // With all the time they need, nothing is left.
+        let more = super::script::share(all(), Duration::from_secs(2)).more;
+        assert!(!more);
+        assert_eq!(done(), [30, 30, 30, 0]);
+        break;
+    }
+}
+
+/// The errors `http.request` gave its callbacks, in the order they ran;
+/// "ok" for an answer.
+const ERRORS: &str = "got = {} function note(s, b, h, e) table.insert(got, e or 'ok') end";
+
+fn errors(vm: &Vm) -> Vec<String> {
+    match vm.eval("return got").unwrap() {
+        Json::Array(a) => a.iter().map(|v| v.as_str().unwrap().to_owned()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Pumps until `n` callbacks ran, 10 s at most.
+fn until_ran(vm: &Vm, session: &super::Session, n: usize) -> Vec<String> {
+    let start = Instant::now();
+    while errors(vm).len() < n && start.elapsed() < Duration::from_secs(10) {
+        session.pump_until(vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    errors(vm)
+}
+
+#[test]
+fn more_requests_than_may_be_open_wait_in_line_and_start_in_call_order() {
+    // Sixty in one go with the default of 16 open: none is refused.
+    let s = site(|_| reply("200 OK", &[], "ok"));
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{}", s.port)],
+        ..Settings::default()
+    };
+    let vm = vm("r");
+    let session = engine(settings.clone()).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{ERRORS} for i = 1, 60 do http.request('http://127.0.0.1:{}/', note) end",
+            s.port
+        ),
+    )
+    .unwrap();
+    assert_eq!(until_ran(&vm, &session, 60), vec!["ok"; 60]);
+    // One at a time, they reach the host in the order they were called.
+    let s = site(|_| reply("200 OK", &[], "ok"));
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{}", s.port)],
+        open: 1,
+        ..settings
+    };
+    let vm = super::tests::vm("one");
+    let session = engine(settings).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{ERRORS} for i = 1, 20 do http.request('http://127.0.0.1:{}/' .. i, note) end",
+            s.port
+        ),
+    )
+    .unwrap();
+    assert_eq!(until_ran(&vm, &session, 20), vec!["ok"; 20]);
+    let asked: Vec<String> = s
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.split(' ').nth(1).unwrap().to_owned())
+        .collect();
+    let order: Vec<String> = (1..=20).map(|i| format!("/{i}")).collect();
+    assert_eq!(asked, order);
+}
+
+#[test]
+fn a_request_that_waits_in_line_times_out_from_its_call() {
+    // The host never answers, and one request may be open: the second
+    // never gets to connect. Its time runs from the call all the same.
+    let port = silent();
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{port}")],
+        open: 1,
+        timeout_ms: 1000,
+        ..Settings::default()
+    };
+    let vm = vm("r");
+    let session = engine(settings).bind(&vm).unwrap();
+    let start = Instant::now();
+    vm.load(
+        "s",
+        &format!("{ERRORS} for i = 1, 2 do http.request('http://127.0.0.1:{port}/', note) end"),
+    )
+    .unwrap();
+    let got = until_ran(&vm, &session, 2);
+    let took = start.elapsed();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert!(
+        got.iter().any(|e| e.contains("no answer within 1 s")),
+        "{got:?}"
+    );
+    assert!(
+        got.iter()
+            .any(|e| e.contains("no free connection within 1 s") && e.contains("([network] open)")),
+        "{got:?}"
+    );
+    assert!(
+        took >= Duration::from_millis(900) && took < Duration::from_millis(1800),
+        "both after one second, not one after the other: {took:?}"
+    );
+}
+
+#[test]
+fn stopping_gives_back_what_waits_in_line() {
+    let port = silent();
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{port}")],
+        open: 1,
+        ..Settings::default()
+    };
+    let vm = vm("r");
+    let session = engine(settings).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{ERRORS}
+            local body = string.rep('x', 100000)
+            for i = 1, 6 do
+                http.request({{ url = 'http://127.0.0.1:{port}/', method = 'POST', body = body }}, note)
+            end"
+        ),
+    )
+    .unwrap();
+    // A waiting request owns its body from the call: one connection with
+    // its body, and five bodies that wait.
+    let (own, all) = session.held();
+    let least = super::LINK + 600_000;
+    assert!(own >= least && all >= least, "{own} {all}");
+    let (own, all) = session.waiting();
+    assert!(
+        (500_000..600_000).contains(&own) && own == all,
+        "{own} {all}"
+    );
+    assert!(until_ran(&vm, &session, 0).is_empty());
+    session.stop();
+    let start = Instant::now();
+    while session.held() != (0, 0) && start.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(session.held(), (0, 0), "stopping gives everything back");
+    assert_eq!(session.waiting(), (0, 0), "and the line's bytes");
+}
+
+#[test]
+fn the_line_is_full_when_its_bytes_or_its_places_are() {
+    // No bytes past what the open connections need: nothing may wait.
+    let port = silent();
+    let exact = Settings {
+        allow: vec![format!("127.0.0.1:{port}")],
+        open: 1,
+        ..Settings::default()
+    };
+    let exact = Settings {
+        queued_bytes: exact.need(1, exact.sockets),
+        ..exact
+    };
+    assert!(exact.policy().is_ok());
+    let vm = vm("r");
+    let session = engine(exact.clone()).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!("{ERRORS} for i = 1, 2 do http.request('http://127.0.0.1:{port}/', note) end"),
+    )
+    .unwrap();
+    let got = until_ran(&vm, &session, 1);
+    assert!(
+        got[0].contains("busy: 1 requests open and no room for more to wait")
+            && got[0].contains("([network] queued_bytes)"),
+        "{got:?}"
+    );
+    // With room: 256 are under way or wait, and the next are refused. The
+    // script goes on.
+    let roomy = Settings {
+        queued_bytes: 64 << 20,
+        ..exact
+    };
+    let vm = super::tests::vm("many");
+    let session = engine(roomy).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!("{ERRORS} for i = 1, 300 do http.request('http://127.0.0.1:{port}/', note) end"),
+    )
+    .unwrap();
+    let got = until_ran(&vm, &session, 44);
+    assert_eq!(got.len(), 44, "{got:?}");
+    assert!(
+        got.iter()
+            .all(|e| e.contains("busy: 256 requests are under way or wait already")),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn two_resources_with_requests_waiting_both_get_on() {
+    // A host that takes its time, one request after another.
+    let s = site(|_| {
+        std::thread::sleep(Duration::from_millis(3));
+        reply("200 OK", &[], "ok")
+    });
+    let settings = Settings {
+        allow: vec![format!("127.0.0.1:{}", s.port)],
+        open: 128,
+        queued_bytes: 192 << 20,
+        ..Settings::default()
+    };
+    assert!(settings.policy().is_ok());
+    let engine = engine(settings);
+    let (large, small) = (vm("large"), vm("small"));
+    let (l, m) = (engine.bind(&large).unwrap(), engine.bind(&small).unwrap());
+    let ask = |n: usize| {
+        format!(
+            "{ERRORS} for i = 1, {n} do http.request('http://127.0.0.1:{}/', note) end",
+            s.port
+        )
+    };
+    // The first takes every connection the server has, and more wait.
+    large.load("s", &ask(250)).unwrap();
+    small.load("s", &ask(5)).unwrap();
+    // The second's five are answered while the first still has most of its
+    // own to go: they did not wait behind all of them.
+    let start = Instant::now();
+    while errors(&small).len() < 5 && start.elapsed() < Duration::from_secs(10) {
+        for (vm, session) in [(&large, &l), (&small, &m)] {
+            session.pump_until(vm, Instant::now() + Duration::from_millis(2));
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(errors(&small), vec!["ok"; 5]);
+    let done = errors(&large).len();
+    assert!(done < 200, "the first had {done} of 250 by then");
+    assert_eq!(until_ran(&large, &l, 250), vec!["ok"; 250]);
+}
+
+// A callback is not cut short, so in a short turn the first resource may
+// run one more than the next. Whoever is first must not depend on a third
+// resource that has nothing to do.
+#[test]
+fn two_busy_resources_get_the_same_beside_an_idle_one() {
+    let (s, settings) = asking(64);
+    let engine = engine(settings);
+    let ready = ready(&engine);
+    // Each callback works for about 1 ms.
+    let script = format!(
+        "{STATUS}
+        local function slow(s) local t = now() while now() - t < 0.001 do end note(s) end
+        for i = 1, 60 do http.request('http://127.0.0.1:{}/', slow) end",
+        s.port
+    );
+    let names = ["a", "b", "idle"];
+    let vms: Vec<Vm> = names.iter().map(|n| vm(n)).collect();
+    let sessions: Vec<_> = vms.iter().map(|vm| engine.bind(vm).unwrap()).collect();
+    for vm in &vms[..2] {
+        vm.load("s", &script).unwrap();
+    }
+    vms[2].load("s", STATUS).unwrap();
+    ready(120);
+    // Eighteen turns of 2.5 ms: room for three callbacks, so two for
+    // whoever is first and one for the other. As the resources' thread
+    // does it: each turn starts behind the resource `share` names.
+    let mut last = None::<String>;
+    for _ in 0..18 {
+        let from = last
+            .as_deref()
+            .map_or(0, |l| names.iter().position(|n| *n == l).unwrap() + 1);
+        let order = (0..3).map(|k| (from + k) % 3);
+        let all = order.map(|i| (names[i], &sessions[i], &vms[i]));
+        let shared = super::script::share(all, Duration::from_micros(2500));
+        last = shared.last.or(last);
+    }
+    let (a, b) = (statuses(&vms[0]).len(), statuses(&vms[1]).len());
+    assert!(a.abs_diff(b) <= 2, "a ran {a}, b ran {b}");
+}
+
+#[test]
 fn settings_are_checked_before_the_start() {
     assert!(Settings::default().policy().is_ok());
+    // The numbers the docs give.
+    let d = Settings::default();
+    assert_eq!((d.per_second, d.local_per_second), (10, 1000));
+    assert_eq!(
+        (d.messages_per_second, d.local_messages_per_second),
+        (50, 10_000)
+    );
+    // The most that was measured to go through cleanly.
+    let most = Settings {
+        per_second: 5000,
+        local_per_second: 5000,
+        messages_per_second: 20_000,
+        local_messages_per_second: 20_000,
+        ..Settings::default()
+    };
+    assert!(most.policy().is_ok());
+    assert_eq!(super::LINK, 1112 << 10);
+    assert_eq!(d.socket(), 1034 << 10);
+    assert_eq!(tight(Vec::new()).socket(), 832 << 10);
+    assert_eq!(d.need(d.open, d.sockets), 26224 << 10);
+    assert_eq!(
+        d.need(super::MOST_OPEN, super::MOST_SOCKETS) + d.response_bytes,
+        216904 << 10
+    );
     for (s, why) in [
         (
             Settings {
                 open: 0,
                 ..Settings::default()
             },
-            "open must be 1 to 64",
+            "open must be 1 to 128",
         ),
         (
             Settings {
-                open: 65,
+                open: 129,
                 ..Settings::default()
             },
             "open must be",
@@ -957,6 +1920,27 @@ fn settings_are_checked_before_the_start() {
                 ..Settings::default()
             },
             "timeout_ms",
+        ),
+        (
+            Settings {
+                per_second: 5001,
+                ..Settings::default()
+            },
+            "per_second must be 1 to 5000",
+        ),
+        (
+            Settings {
+                local_per_second: 5001,
+                ..Settings::default()
+            },
+            "local_per_second must be 1 to 5000",
+        ),
+        (
+            Settings {
+                local_messages_per_second: 20_001,
+                ..Settings::default()
+            },
+            "local_messages_per_second must be 1 to 20000",
         ),
         (
             Settings {

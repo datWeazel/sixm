@@ -3940,6 +3940,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sixm-script",
+ "socket2",
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",

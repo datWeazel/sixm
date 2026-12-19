@@ -16,29 +16,27 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use hyper::Method;
 use hyper::header::{HeaderName, HeaderValue};
 use mlua::{Function, Table, Value};
 use sixm_script::Vm;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 use super::http::{Redirect, Request, Response};
 use super::policy::{self, Scheme};
 use super::ws::{self, Event};
-use super::{Budget, Engine, MOST_OPEN, MOST_SOCKETS, On};
+use super::{Budget, Engine, HEAD, Hold, LINE, LINK, MOST_SOCKETS, On, Paid, QUEUED, clip};
 
 /// The most headers one request may send.
 const MOST_HEADERS: usize = 64;
-/// Callbacks run in one go, requests' and sockets' together, so many
-/// answers at once don't hold the tick.
-const PER_PUMP: usize = 8;
-/// Callbacks one resource may have waiting, answered or not, and sockets it
-/// may have, refused or not. Past it, a call is an error in the script at
-/// once: a loop that never yields can't fill the server's memory with
-/// refusals.
+/// Callbacks one resource may have waiting: of requests that started,
+/// answered or not, and as many again of requests that were refused. And
+/// the sockets it may have, refused or not. Past it, a call is an error in
+/// the script at once: a loop that never yields can't fill the server's
+/// memory with refusals.
 const MOST_WAITING: usize = 256;
 /// What one socket may have waiting for its script before it stops reading.
 const SOCKET_EVENTS: usize = 64;
@@ -64,10 +62,16 @@ enum State {
 }
 
 type Queue = Rc<RefCell<VecDeque<(Function, State)>>>;
+/// Requests that were refused before they started, with why. Apart from
+/// the queue: their callbacks run when no answer and no socket has
+/// anything ready, so a script that asks for more than it may never slows
+/// down what it did get.
+type Refused = Rc<RefCell<VecDeque<(Function, String)>>>;
 
 /// One running resource's requests and sockets.
 pub struct Session {
     queue: Queue,
+    refused: Refused,
     socks: Socks,
     /// The socket asked first next time, so a busy one doesn't hold the rest.
     turn: Cell<usize>,
@@ -77,6 +81,10 @@ pub struct Session {
     /// None with the network off. Only the tests look at it.
     #[cfg_attr(not(test), allow(dead_code))]
     budget: Option<Budget>,
+    /// The bytes of its requests that wait in line. Only the tests look
+    /// at it.
+    #[cfg_attr(not(test), allow(dead_code))]
+    line: Option<Budget>,
 }
 
 impl Session {
@@ -88,6 +96,7 @@ impl Session {
                 task.abort();
             }
         }
+        self.refused.borrow_mut().clear();
         for sock in self.socks.borrow_mut().drain(..) {
             let mut sock = sock.borrow_mut();
             if let Some(shut) = sock.shut.take() {
@@ -101,15 +110,23 @@ impl Session {
         }
     }
 
-    /// Runs the callbacks of answers and messages that came, until `until`.
-    /// Returns the lines for the owner's log.
-    /// Requests and sockets take turns.
-    pub fn pump_until(&self, vm: &Vm, until: Instant) -> Vec<String> {
+    /// Runs callbacks until `until`, or until nothing is ready. Time is the
+    /// only limit: how many fit depends on what the script does in them.
+    /// Requests and sockets take turns; refusals come when neither has
+    /// anything. Returns the lines for the owner's log, whether the time
+    /// ended it, so that more may be ready, and whether any callback ran.
+    pub fn pump(&self, vm: &Vm, until: Instant) -> (Vec<String>, bool, bool) {
         let mut lines = Vec::new();
-        let mut done = 0;
+        let mut ran = false;
         // Whether each kind may still have something.
         let (mut requests, mut sockets) = (true, true);
-        while done < PER_PUMP && Instant::now() < until && (requests || sockets) {
+        // Only the refusals there are now: one that a callback here earns
+        // comes in a later turn, never during the call that earned it.
+        let mut refusals = self.refused.borrow().len();
+        loop {
+            if Instant::now() >= until {
+                return (lines, true, ran);
+            }
             if sockets && (self.sockets_next.get() || !requests) {
                 let Some((sock, event)) = self.next_event() else {
                     sockets = false;
@@ -119,25 +136,38 @@ impl Session {
                     lines.push(line);
                     continue;
                 }
-                done += 1;
                 self.sockets_next.set(false);
+                ran = true;
                 if let Err(e) = dispatch(vm, &sock, event) {
                     lines.push(format!("ws callback: {e}"));
                 }
-            } else {
+            } else if requests {
                 let Some((cb, (result, notes))) = self.next() else {
                     requests = false;
                     continue;
                 };
-                done += 1;
                 self.sockets_next.set(true);
+                ran = true;
                 lines.extend(notes);
                 if let Err(e) = deliver(vm, cb, result) {
                     lines.push(format!("http callback: {e}"));
                 }
+            } else {
+                if refusals == 0 {
+                    return (lines, false, ran);
+                }
+                refusals -= 1;
+                let Some((cb, why)) = self.refused.borrow_mut().pop_front() else {
+                    return (lines, false, ran);
+                };
+                ran = true;
+                if let Err(e) = deliver(vm, cb, Err(why)) {
+                    lines.push(format!("http callback: {e}"));
+                }
+                // An answer may have come meanwhile: it goes first.
+                (requests, sockets) = (true, true);
             }
         }
-        lines
     }
 
     /// The next thing a socket brought, taking turns between sockets.
@@ -202,6 +232,54 @@ impl Session {
     }
 }
 
+/// Runs the callbacks of all of `all` for `time` at most, and shares it:
+/// each gets an equal part of what is left, and what one does not need
+/// goes to those that still have something, again in equal parts. So a
+/// resource with answers waiting always gets its part of every turn,
+/// however busy the others are, and none of the time is lost while anyone
+/// has work.
+///
+/// A callback is not cut short, so a part may be one callback more or less.
+/// To even that out, the caller starts the next turn behind `last`.
+pub fn share<'a>(
+    all: impl Iterator<Item = (&'a str, &'a Session, &'a Vm)>,
+    time: Duration,
+) -> Shared {
+    let until = Instant::now() + time;
+    let mut shared = Shared::default();
+    let mut busy: Vec<_> = all.collect();
+    while !busy.is_empty() {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            shared.more = true;
+            break;
+        }
+        let part = left / busy.len() as u32;
+        busy.retain(|(name, session, vm)| {
+            let (said, more, ran) = session.pump(vm, (Instant::now() + part).min(until));
+            if ran {
+                shared.last = Some((*name).to_owned());
+            }
+            shared
+                .lines
+                .extend(said.into_iter().map(|line| ((*name).to_owned(), line)));
+            more
+        });
+    }
+    shared
+}
+
+/// What a turn of [`share`] did.
+#[derive(Default)]
+pub struct Shared {
+    /// For the owner's log, with their resource.
+    pub lines: Vec<(String, String)>,
+    /// The time ended it: more may be ready.
+    pub more: bool,
+    /// The resource whose callback ran last, if any ran.
+    pub last: Option<String>,
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         self.stop()
@@ -214,15 +292,15 @@ fn deliver(vm: &Vm, cb: Function, result: Result<Response, String>) -> Result<()
         let made = result.and_then(|r| {
             (|| -> mlua::Result<_> {
                 let headers = lua.create_table()?;
-                for (k, v) in r.headers {
-                    headers.raw_set(k, v)?;
+                for (k, v) in &r.headers {
+                    headers.raw_set(k.as_str(), v.as_str())?;
                 }
                 let body = lua.create_string(&r.body)?;
-                // In the script's memory now.
-                drop(r.hold);
                 Ok((r.status, body, headers))
             })()
             .map_err(|_| "the reply exceeds the resource's memory".to_owned())
+            // In the script's memory now: `r` ends here, its bytes and
+            // then their room.
         });
         match made {
             Ok((status, body, headers)) => cb.call::<()>((status, body, headers, Value::Nil)),
@@ -251,16 +329,29 @@ impl Drop for Open {
     }
 }
 
-/// Requests a resource may start in a second, filled up again over time.
+/// What a resource may start or send in a second, filled up again over
+/// time.
 struct Bucket {
+    rate: u32,
+    /// The setting it is, for the refusal.
+    name: &'static str,
     left: Cell<f64>,
     at: Cell<Instant>,
 }
 
 impl Bucket {
-    fn take(&self, per_second: u32) -> bool {
+    fn new(rate: u32, name: &'static str) -> Bucket {
+        Bucket {
+            rate,
+            name,
+            left: Cell::new(f64::from(rate)),
+            at: Cell::new(Instant::now()),
+        }
+    }
+
+    fn take(&self) -> bool {
         let now = Instant::now();
-        let rate = f64::from(per_second);
+        let rate = f64::from(self.rate);
         let left =
             (self.left.get() + now.duration_since(self.at.get()).as_secs_f64() * rate).min(rate);
         self.at.set(now);
@@ -270,9 +361,52 @@ impl Bucket {
     }
 }
 
+/// A resource's two rates. Local and private addresses are the owner's own
+/// services, where a core beside the server may be asked for every player's
+/// every step. Any other host is somebody else's, and a script that runs
+/// away must not flood it. Which of the two a host is shows in its address
+/// alone: `[network]` takes a local or private one only as the address
+/// itself, never by a name.
+struct Rates {
+    local: Bucket,
+    other: Bucket,
+}
+
+impl Rates {
+    /// Takes one from the rate for a host that is `local` or not, or says
+    /// why not. `what`: "requests" or "messages".
+    fn take(&self, local: bool, what: &str) -> Result<(), String> {
+        let bucket = if local { &self.local } else { &self.other };
+        if bucket.take() {
+            return Ok(());
+        }
+        Err(format!(
+            "rate limited: more than {} {what} a second ([network] {})",
+            bucket.rate, bucket.name
+        ))
+    }
+}
+
+/// A script's own text for an error message: never more than a few words
+/// of it, since errors wait for their callback uncounted.
+fn short(text: &str) -> &str {
+    let mut end = text.len().min(64);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 /// Reads `http.request`'s options into a request of at most `most` bytes.
-/// Returns it and its size.
-fn request(options: Value, most: usize) -> Result<(Request, usize), String> {
+/// `room` gives the room for a head and a body of that many bytes, or the
+/// reason there is none. It is asked before the headers and the body are
+/// copied out of the script: for the most the headers may be, and what
+/// they don't take is given back.
+fn request(
+    options: Value,
+    most: usize,
+    room: impl FnOnce(usize) -> Result<Hold, String>,
+) -> Result<(Request, Hold), String> {
     let bad = |_: mlua::Error| {
         "http.request: give a url, or a table with url, method, headers, body and redirect"
             .to_owned()
@@ -294,28 +428,39 @@ fn request(options: Value, most: usize) -> Result<(Request, usize), String> {
     let url = policy::url(&url, &[Scheme::Http, Scheme::Https])?;
     let method = match method.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         None => Method::GET,
-        Some(m) => Method::from_bytes(m.to_ascii_uppercase().as_bytes())
-            .ok()
+        // No longer than any there is: LINE counts it.
+        Some(m) => Some(m)
+            .filter(|m| m.len() <= 32)
+            .and_then(|m| Method::from_bytes(m.to_ascii_uppercase().as_bytes()).ok())
             .filter(|m| *m != Method::CONNECT && *m != Method::TRACE)
-            .ok_or_else(|| format!("http.request: {m} is not a method"))?,
+            .ok_or_else(|| format!("http.request: {} is not a method", short(m)))?,
     };
     let redirect = match redirect.as_deref() {
         None => Redirect::default(),
         Some(r) => Redirect::read(r).ok_or_else(|| {
-            format!("http.request: redirect is same-origin, follow or manual, not {r}")
+            format!(
+                "http.request: redirect is same-origin, follow or manual, not {}",
+                short(r)
+            )
         })?,
     };
-    let (headers, mut size) = read_headers(headers, "http.request", HTTP_OURS)?;
-    size += url.path.len() + url.host_header().len();
-    let body = body
-        .map(|b| Bytes::copy_from_slice(&b.as_bytes()))
-        .unwrap_or_default();
-    size += body.len();
-    if size > most {
-        return Err(format!(
-            "http.request: the request is larger than {most} bytes ([network] request_bytes)"
-        ));
+    let size = body.as_ref().map_or(0, |b| b.as_bytes().len());
+    let large = || {
+        format!("http.request: the request is larger than {most} bytes ([network] request_bytes)")
+    };
+    if url.path.len() + url.host_header().len() + size > most {
+        return Err(large());
     }
+    // Before the headers: what is declared last is dropped first.
+    let mut hold = room(HEAD + LINE + size)?;
+    let (headers, head) = read_headers(headers, "http.request", HTTP_OURS)?;
+    if head + url.path.len() + url.host_header().len() + size > most {
+        return Err(large());
+    }
+    drop(hold.split(HEAD - head));
+    let body = body
+        .map(|b| super::counted(|| Bytes::copy_from_slice(&b.as_bytes())))
+        .unwrap_or_default();
     Ok((
         Request {
             method,
@@ -324,12 +469,13 @@ fn request(options: Value, most: usize) -> Result<(Request, usize), String> {
             body,
             redirect,
         },
-        size,
+        hold,
     ))
 }
 
 /// Reads a script's `headers` table for `what`, leaving out `ours`. Returns
-/// them and the bytes they take.
+/// them and the bytes they take, at most HEAD: a larger one is refused
+/// before it is copied out of the script.
 fn read_headers(
     headers: Option<Table>,
     what: &str,
@@ -337,27 +483,44 @@ fn read_headers(
 ) -> Result<(Vec<(HeaderName, HeaderValue)>, usize), String> {
     let mut size = 0;
     let mut list = Vec::new();
-    let pairs: Vec<_> = headers
-        .map(|t| t.pairs::<String, Value>().collect())
-        .unwrap_or_default();
-    for pair in pairs {
-        let (name, value) =
-            pair.map_err(|_| format!("{what}: header names and values are strings"))?;
-        let value = match value {
+    let Some(headers) = headers else {
+        return Ok((list, size));
+    };
+    let strings = || format!("{what}: header names and values are strings");
+    let large = || format!("{what}: the headers are larger than {HEAD} bytes");
+    let fits = |size: usize, more: usize| size + more + 4 <= HEAD;
+    for pair in headers.pairs::<Value, Value>() {
+        let (name, value) = pair.map_err(|_| strings())?;
+        let name = match &name {
+            Value::String(s) if !fits(size, s.as_bytes().len()) => return Err(large()),
+            Value::String(s) => s.to_str().map_err(|_| strings())?.to_owned(),
+            Value::Integer(n) => n.to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => return Err(strings()),
+        };
+        let value = match &value {
+            Value::String(s) if !fits(size, name.len() + s.as_bytes().len()) => {
+                return Err(large());
+            }
             Value::String(s) => s.as_bytes().to_vec(),
             Value::Integer(n) => n.to_string().into_bytes(),
             Value::Number(n) => n.to_string().into_bytes(),
             Value::Boolean(b) => b.to_string().into_bytes(),
-            _ => return Err(format!("{what}: header {name} is not a string")),
+            _ => {
+                return Err(format!("{what}: header {} is not a string", short(&name)));
+            }
         };
         let name = HeaderName::from_bytes(name.trim().to_ascii_lowercase().as_bytes())
-            .map_err(|_| format!("{what}: {name} is not a header name"))?;
+            .map_err(|_| format!("{what}: {} is not a header name", short(&name)))?;
         // Ours to set: the framing and where it goes.
         if ours.contains(&name.as_str()) {
             continue;
         }
-        let value = HeaderValue::from_bytes(&value)
+        let value = super::counted(|| HeaderValue::from_bytes(&value))
             .map_err(|_| format!("{what}: header {name} has a line break or control character"))?;
+        if !fits(size, name.as_str().len() + value.len()) {
+            return Err(large());
+        }
         size += name.as_str().len() + value.len() + 4;
         list.push((name, value));
         if list.len() > MOST_HEADERS {
@@ -368,54 +531,157 @@ fn read_headers(
 }
 
 /// Starts a request: waiting for its answer, or refused at once.
+/// A resource's requests on their way to a connection. More than may be
+/// open wait in line, and start in the order they were called: the places are given in the order they are asked for, and the
+/// network's one thread asks in call order.
+struct Line {
+    /// This resource's places: `[network] open`.
+    own: Arc<Semaphore>,
+    /// Its requests that wait: for a place, or for room for their
+    /// connection.
+    behind: Arc<AtomicUsize>,
+    /// What its waiting requests may hold ([`Settings::line`]).
+    bytes: Budget,
+}
+
+/// What one request has of its way to a connection, and what it still
+/// waits for.
+struct Way {
+    own: Arc<Semaphore>,
+    all: Arc<Semaphore>,
+    /// Its place among its resource's requests, and among the server's.
+    got: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
+    /// Counted while it waits.
+    behind: Option<Behind>,
+    /// While it waits: its bytes in the line, and no room for a
+    /// connection yet.
+    waits: Option<Hold>,
+}
+
+/// One request that waits in line.
+struct Behind(Arc<AtomicUsize>);
+
+impl Behind {
+    fn new(count: &Arc<AtomicUsize>) -> Behind {
+        count.fetch_add(1, Ordering::AcqRel);
+        Behind(count.clone())
+    }
+}
+
+impl Drop for Behind {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Way {
+    /// A place for the resource, then one of the server's, then room for
+    /// the connection, added to `hold`. The resource's first: a resource
+    /// with many waiting stands in the server's line with no more than may
+    /// be open for it, so another resource's request is never behind all
+    /// of them.
+    async fn open(
+        self,
+        mut hold: Hold,
+        budget: &Budget,
+    ) -> (Hold, (OwnedSemaphorePermit, OwnedSemaphorePermit)) {
+        let own = match self.got.0 {
+            Some(place) => place,
+            None => self.own.acquire_owned().await.expect("never closed"),
+        };
+        let all = match self.got.1 {
+            Some(place) => place,
+            None => self.all.acquire_owned().await.expect("never closed"),
+        };
+        if let Some(waits) = self.waits {
+            hold.merge(budget.take(LINK).await);
+            drop(waits);
+        }
+        drop(self.behind);
+        (hold, (own, all))
+    }
+}
+
 fn start(
     on: &On,
     resource: &str,
-    queue: &Queue,
-    bucket: &Bucket,
+    line: &Line,
+    rates: &Rates,
     budget: &Budget,
     options: Value,
 ) -> Result<State, String> {
-    let (req, size) = request(options, on.settings.request_bytes)?;
-    let open = queue
-        .borrow()
-        .iter()
-        .filter(|(_, s)| matches!(s, State::Waiting(..)))
-        .count();
-    if open >= on.settings.open {
-        return Err(format!(
-            "busy: {} requests open ([network] open)",
-            on.settings.open
-        ));
+    let mut way = Way {
+        own: line.own.clone(),
+        all: on.open.clone(),
+        got: (None, None),
+        behind: None,
+        waits: None,
+    };
+    let (req, hold) = request(options, on.settings.request_bytes, |bytes| {
+        // A free place and room for its connection: it starts at once. Not
+        // past one that waits, though: what came free is the next in
+        // line's, also before that one has asked for it.
+        if line.behind.load(Ordering::Acquire) == 0 {
+            way.got.0 = line.own.clone().try_acquire_owned().ok();
+        }
+        if way.got.0.is_some() {
+            way.got.1 = on.open.clone().try_acquire_owned().ok();
+        }
+        if way.got.1.is_some()
+            && let Some(hold) = budget.try_take(bytes + LINK)
+        {
+            return Ok(hold);
+        }
+        // It waits in line, and owns its bytes from here on.
+        let hold = budget.try_take(bytes).ok_or_else(|| full(on))?;
+        way.waits = Some(line.bytes.try_take(bytes).ok_or_else(|| {
+            format!(
+                "busy: {} requests open and no room for more to wait ([network] queued_bytes)",
+                on.settings.open
+            )
+        })?);
+        Ok(hold)
+    })?;
+    if let Some(waits) = &mut way.waits {
+        // What the request turned out to take.
+        waits.keep(hold.bytes());
+        way.behind = Some(Behind::new(&line.behind));
     }
-    // And what its connection may read before the body.
-    let hold = budget
-        .try_take(size + super::STAGING)
-        .ok_or_else(|| full(on))?;
-    if !bucket.take(on.settings.per_second) {
-        return Err(format!(
-            "rate limited: more than {} requests a second ([network] per_second)",
-            on.settings.per_second
-        ));
-    }
-    let open = Open::take(&on.open, MOST_OPEN)
-        .ok_or_else(|| format!("busy: the server has {MOST_OPEN} requests open"))?;
+    rates.take(req.url.target.host.local(), "requests")?;
     let runtime = on.runtime.as_ref().ok_or("the network stopped")?;
     let (tx, rx) = oneshot::channel();
     let (net, limits, resource) = (on.net.clone(), on.settings.limits(), resource.to_owned());
     let budget = budget.clone();
+    let wake = on.wake.clone();
+    let open = on.settings.open;
+    // Its time runs from the call, in line or not.
+    let until = tokio::time::Instant::now() + limits.timeout;
     let task = runtime.spawn(async move {
-        let _open = open;
         let mut notes = Vec::new();
-        let result = net
-            .perform(&resource, req, hold, &limits, &budget, &mut notes)
-            .await;
-        let _ = tx.send((result, notes));
+        // A place that comes free at the very end is no use any more.
+        let got = tokio::time::timeout_at(until, way.open(hold, &budget)).await;
+        let result = match got.ok().filter(|_| tokio::time::Instant::now() < until) {
+            None => Err(format!(
+                "no free connection within {} s: {open} requests open ([network] open)",
+                limits.timeout.as_secs_f32()
+            )),
+            // Open until its connection is gone, not until its callback
+            // ran: an answer that waits for the script holds no connection.
+            // In a box of its own, made only now and freed here: while the
+            // request waits it must be small, and so must the task once it
+            // is done, until its callback ran.
+            Some((hold, _open)) => {
+                Box::pin(net.perform(&resource, req, hold, &limits, until, &budget, &mut notes))
+                    .await
+            }
+        };
+        let notes = notes.into_iter().map(clip).collect();
+        let _ = tx.send((result.map_err(clip), notes));
+        wake.now();
     });
     Ok(State::Waiting(rx, task.abort_handle()))
 }
 
-/// Why something a script sends is refused: no room in the budget.
 fn full(on: &On) -> String {
     format!(
         "busy: the resource has {} bytes waiting ([network] queued_bytes)",
@@ -431,49 +697,79 @@ impl Engine {
             Budget::new(
                 on.settings.queued_bytes,
                 on.queued.clone(),
-                on.settings.server_queued_bytes,
+                on.settings.server_queued_bytes - on.settings.scratch(),
             )
         });
         let on = self.on.clone();
         let resource = vm.name().to_owned();
-        let per_second = on.as_ref().map_or(1, |on| on.settings.per_second);
-        let bucket = Bucket {
-            left: Cell::new(f64::from(per_second)),
-            at: Cell::new(Instant::now()),
+        // Off, the rates are never asked.
+        let set = on.as_ref().map(|on| &on.settings);
+        let rates = Rates {
+            local: Bucket::new(set.map_or(1, |s| s.local_per_second), "local_per_second"),
+            other: Bucket::new(set.map_or(1, |s| s.per_second), "per_second"),
         };
         let mine = queue.clone();
+        let refused: Refused = Default::default();
+        let (told, wake) = (refused.clone(), self.wake.clone());
+        let line = on.as_ref().map(|on| Line {
+            own: Arc::new(Semaphore::new(on.settings.open)),
+            behind: Default::default(),
+            bytes: Budget::new(on.settings.line().0, on.line.clone(), on.settings.line().1),
+        });
+        let waiting = line.as_ref().map(|line| line.bytes.clone());
         let mut bytes = budget.clone();
         vm.function(
             "http",
             "request",
             move |_, (options, cb): (Value, Option<Function>)| {
                 let cb = cb.ok_or_else(|| mlua::Error::runtime("http.request: give a callback"))?;
-                if mine.borrow().len() >= MOST_WAITING {
-                    return Err(mlua::Error::runtime(format!(
+                let full = || {
+                    mlua::Error::runtime(format!(
                         "http.request: {MOST_WAITING} callbacks are waiting already"
-                    )));
-                }
-                let state = match (&on, &bytes) {
-                    (Some(on), Some(budget)) => {
-                        start(on, &resource, &mine, &bucket, budget, options)
+                    ))
+                };
+                let started = match (&on, &bytes, &line) {
+                    _ if mine.borrow().len() >= MOST_WAITING => Err(format!(
+                        "busy: {MOST_WAITING} requests are under way or wait already"
+                    )),
+                    (Some(on), Some(budget), Some(line)) => {
+                        start(on, &resource, line, &rates, budget, options)
                     }
                     _ => Err("network off: server.toml has no [network]".to_owned()),
+                };
+                match started {
+                    Ok(state) => mine.borrow_mut().push_back((cb, state)),
+                    Err(e) => {
+                        // Counted apart from the requests under way: these
+                        // are what stops a loop that never yields.
+                        if told.borrow().len() >= MOST_WAITING {
+                            return Err(full());
+                        }
+                        told.borrow_mut().push_back((cb, clip(e)));
+                        // Ready at once, for a later tick.
+                        wake.now();
+                    }
                 }
-                .unwrap_or_else(|e| State::Ready((Err(e), Vec::new())));
-                mine.borrow_mut().push_back((cb, state));
                 Ok(())
             },
         )?;
         let socks: Socks = Default::default();
         let on = self.on.clone();
         let resource = vm.name().to_owned();
-        let rate = on.as_ref().map_or(1, |on| on.settings.messages_per_second);
-        let bucket = Rc::new(Bucket {
-            left: Cell::new(f64::from(rate)),
-            at: Cell::new(Instant::now()),
+        let set = on.as_ref().map(|on| &on.settings);
+        let rates = Rc::new(Rates {
+            local: Bucket::new(
+                set.map_or(1, |s| s.local_messages_per_second),
+                "local_messages_per_second",
+            ),
+            other: Bucket::new(
+                set.map_or(1, |s| s.messages_per_second),
+                "messages_per_second",
+            ),
         });
         let message_bytes = on.as_ref().map_or(0, |on| on.settings.message_bytes);
         let mine = socks.clone();
+        let wake = self.wake.clone();
         bytes = budget.clone();
         vm.function(
             "ws",
@@ -499,30 +795,37 @@ impl Engine {
                     refused: None,
                     out: None,
                     shut: None,
+                    local: false,
                 };
                 let started = match (&on, &bytes) {
                     (Some(on), Some(budget)) => connect(on, &resource, &mine, budget, url, options),
                     _ => Err("network off: server.toml has no [network]".to_owned()),
                 };
                 match started {
-                    Ok((events, out, shut)) => {
+                    Ok((events, out, shut, local)) => {
+                        sock.local = local;
                         sock.events = Some(events);
                         sock.out = Some(out);
                         sock.shut = Some(shut);
                     }
-                    Err(e) => sock.refused = Some(e),
+                    Err(e) => {
+                        sock.refused = Some(clip(e));
+                        wake.now();
+                    }
                 }
                 let sock = Rc::new(RefCell::new(sock));
                 mine.borrow_mut().push(sock.clone());
-                handle(lua, sock, bucket.clone(), rate, message_bytes, on.clone(), bytes.clone())
+                handle(lua, sock, rates.clone(), message_bytes, on.clone(), bytes.clone())
             },
         )?;
         Ok(Session {
             queue,
+            refused,
             socks,
             turn: Cell::new(0),
             sockets_next: Cell::new(false),
             budget,
+            line: waiting,
         })
     }
 }
@@ -540,6 +843,9 @@ struct Sock {
     /// None once closed.
     out: Option<mpsc::Sender<ws::Out>>,
     shut: Option<oneshot::Sender<ws::Shut>>,
+    /// Its host is on the server's own network: which rate its messages
+    /// count for.
+    local: bool,
 }
 
 impl Sock {
@@ -565,6 +871,7 @@ fn connect(
         mpsc::Receiver<Event>,
         mpsc::Sender<ws::Out>,
         oneshot::Sender<ws::Shut>,
+        bool,
     ),
     String,
 > {
@@ -574,6 +881,7 @@ fn connect(
     }
     .ok_or("ws.connect: give an address")?;
     let url = policy::url(&url, &[Scheme::Ws, Scheme::Wss])?;
+    let local = url.target.host.local();
     let headers = match options {
         Value::Nil => None,
         Value::Table(t) => t
@@ -581,14 +889,6 @@ fn connect(
             .map_err(|_| "ws.connect: options.headers is a table")?,
         _ => return Err("ws.connect: options is a table".into()),
     };
-    let (headers, size) = read_headers(headers, "ws.connect", WS_OURS)?;
-    let most = on.settings.request_bytes;
-    let size = size + url.path.len() + url.host_header().len();
-    if size > most {
-        return Err(format!(
-            "ws.connect: the handshake is larger than {most} bytes ([network] request_bytes)"
-        ));
-    }
     let live = socks
         .borrow()
         .iter()
@@ -600,10 +900,21 @@ fn connect(
             on.settings.sockets
         ));
     }
-    // And what the handshake's answer may bring.
-    let asked = budget
-        .try_take(size + super::STAGING)
+    // The socket's own from here until its connection is gone, and the
+    // handshake's headers: taken before they are copied out of the script,
+    // for the most they may be. What they don't take is given back.
+    let mut room = budget
+        .try_take(HEAD + LINE + on.settings.socket())
         .ok_or_else(|| full(on))?;
+    let mut asked = room.split(HEAD + LINE);
+    let (headers, head) = read_headers(headers, "ws.connect", WS_OURS)?;
+    let most = on.settings.request_bytes;
+    if head + url.path.len() + url.host_header().len() > most {
+        return Err(format!(
+            "ws.connect: the handshake is larger than {most} bytes ([network] request_bytes)"
+        ));
+    }
+    asked.keep(head + LINE);
     let open = Open::take(&on.sockets, MOST_SOCKETS)
         .ok_or_else(|| format!("busy: the server has {MOST_SOCKETS} sockets open"))?;
     let runtime = on.runtime.as_ref().ok_or("the network stopped")?;
@@ -617,29 +928,30 @@ fn connect(
         resource.to_owned(),
         budget.clone(),
     );
+    let wake = on.wake.clone();
     runtime.spawn(async move {
         let _open = open;
         ws::run(
+            room,
             net,
             resource,
             (ask, asked),
             limits,
             budget,
-            events,
+            ws::Told::new(events, wake),
             sent,
             shut_rx,
         )
         .await;
     });
-    Ok((heard, out, shut))
+    Ok((heard, out, shut, local))
 }
 
 /// The table a script gets for a socket: `send` and `close`.
 fn handle(
     lua: &mlua::Lua,
     sock: Rc<RefCell<Sock>>,
-    bucket: Rc<Bucket>,
-    rate: u32,
+    rates: Rc<Rates>,
     message_bytes: usize,
     on: Option<Arc<On>>,
     budget: Option<Budget>,
@@ -657,7 +969,7 @@ fn handle(
             let Some(out) = sock.out.as_ref() else {
                 return no("closed".into());
             };
-            let Ok(text) = text.to_str().map(|t| t.to_owned()) else {
+            let Ok(text) = text.to_str() else {
                 return no("the message is not UTF-8 text".into());
             };
             if text.len() > message_bytes {
@@ -668,16 +980,17 @@ fn handle(
             let (Some(on), Some(budget)) = (&on, &budget) else {
                 return no("closed".into());
             };
-            // The text, and its frame while it is written.
-            let Some(hold) = budget.try_take(2 * text.len()) else {
+            // Before it is copied out of the script, with its place in the
+            // queue. Its copy in the write buffer is the socket's.
+            let Some(hold) = budget.try_take(text.len() + QUEUED) else {
                 return no(full(on));
             };
-            if !bucket.take(rate) {
-                return no(format!(
-                    "rate limited: more than {rate} messages a second ([network] messages_per_second)"
-                ));
+            if let Err(why) = rates.take(sock.local, "messages") {
+                return no(why);
             }
-            match out.try_send((text, hold)) {
+            // Its copy and its place in the queue: both are what was counted.
+            let sent = super::counted(|| out.try_send(Paid::new(text.to_owned(), hold)));
+            match sent {
                 Ok(()) => Ok((true, None)),
                 Err(mpsc::error::TrySendError::Full(_)) => {
                     no("the send queue is full ([network] send_queue)".into())
@@ -735,7 +1048,8 @@ fn dispatch(vm: &Vm, sock: &Rc<RefCell<Sock>>, event: Event) -> Result<(), Strin
             return Ok(());
         };
         match event {
-            Event::Message(text, _hold) => f.call::<()>(vm.lua().create_string(&text)?),
+            // `m` ends with the call: its bytes, then their room.
+            Event::Message(m) => f.call::<()>(vm.lua().create_string(m.as_str())?),
             Event::Close(code, reason) => f.call::<()>((code, reason)),
             Event::Error(e) => f.call::<()>(e),
             _ => f.call::<()>(()),
@@ -749,5 +1063,17 @@ impl Session {
     /// Bytes held: the resource's and the server's.
     pub fn held(&self) -> (usize, usize) {
         self.budget.as_ref().map_or((0, 0), Budget::held)
+    }
+
+    /// Bytes of requests that wait in line: the resource's and the
+    /// server's.
+    pub fn waiting(&self) -> (usize, usize) {
+        self.line.as_ref().map_or((0, 0), Budget::held)
+    }
+
+    /// Runs the callbacks of answers and messages that came, until `until`.
+    /// Returns the lines for the owner's log.
+    pub fn pump_until(&self, vm: &Vm, until: Instant) -> Vec<String> {
+        self.pump(vm, until).0
     }
 }

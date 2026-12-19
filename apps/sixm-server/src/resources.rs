@@ -67,6 +67,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -306,6 +307,8 @@ fn log_event_name(name: &str) -> String {
 
 /// What reaches the scripts' thread.
 enum In {
+    /// Something is ready for a script: an answer or a message.
+    Wake,
     Joined(PlayerInfo),
     Left(PlayerInfo, &'static str),
     Died { player: PlayerInfo, killer: Option<u32>, weapon: u64 },
@@ -566,6 +569,10 @@ impl Resources {
         log: impl Fn(String) + Send + 'static,
     ) -> Resources {
         let (tx, rx) = mpsc::channel();
+        // An answer or a message that is ready wakes the thread.
+        let woken = (Woken::default(), Woken::default());
+        db.wake().set(woken.0.waker(&tx));
+        net.wake().set(woken.1.waker(&tx));
         let (player_queue, warnings) = PlayerQueueBudget::new();
         server.set_scripts(Arc::new(ToThread {
             tx: tx.clone(),
@@ -586,7 +593,7 @@ impl Resources {
                     online,
                     Box::new(log),
                 )
-                .run(rx, warnings)
+                .run(rx, warnings, woken)
             })
             .expect("the resources' thread");
         Resources { tx }
@@ -1076,7 +1083,8 @@ impl Host {
         out
     }
 
-    fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>) {
+    /// `woken`: the database's and the network's.
+    fn run(mut self, rx: mpsc::Receiver<In>, warnings: mpsc::Receiver<u32>, woken: (Woken, Woken)) {
         let found = self.found();
         if found.is_empty() {
             self.say(format!("resources: none in {} (a folder per resource, with a resource.toml or a FiveM fxmanifest.lua)", self.dir.display()));
@@ -1090,11 +1098,21 @@ impl Host {
         // The resource served last by each pump: a busy one can't keep the
         // later ones' callbacks waiting forever.
         let (mut last_database, mut last_network) = (None::<String>, None::<String>);
+        let (mut database, mut network) = (Turn::new(woken.0), Turn::new(woken.1));
+        // When the callbacks' turns ended and the rest of the pass began.
+        let mut rest = None::<Instant>;
         loop {
             for id in warnings.try_iter().take(8) {
                 (self.log)(format!("#{id} exceeded a resource queue budget: dropping work"));
             }
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            if let Some(since) = rest.take() {
+                database.passed(since.elapsed());
+                network.passed(since.elapsed());
+            }
+            // Callbacks that wait for their time get it as soon as there is
+            // some, not a whole tick later.
+            let wait = TICK.min(database.wait()).min(network.wait());
+            match rx.recv_timeout(wait) {
                 Ok(i @ In::Settle(_)) => {
                     self.take(i);
                     break;
@@ -1103,26 +1121,37 @@ impl Host {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            let until = Instant::now() + Duration::from_millis(2);
-            for (name, resource) in round(&self.running, last_database.as_deref()) {
-                last_database = Some(name.clone());
-                if let Err(error) = resource.db.pump_until(&resource.vm, until) {
-                    (self.log)(format!("[{name}] database callback: {error}"));
+            if let Some(time) = database.time() {
+                let start = Instant::now();
+                let until = start + time;
+                let mut more = false;
+                for (name, resource) in round(&self.running, last_database.as_deref()) {
+                    last_database = Some(name.clone());
+                    match resource.db.pump_until(&resource.vm, until) {
+                        Ok(left) => more |= left,
+                        Err(error) => (self.log)(format!("[{name}] database callback: {error}")),
+                    }
+                    if Instant::now() >= until {
+                        more = true;
+                        break;
+                    }
                 }
-                if Instant::now() >= until {
-                    break;
-                }
+                database.took(start.elapsed(), more);
             }
-            let until = Instant::now() + Duration::from_millis(2);
-            for (name, resource) in round(&self.running, last_network.as_deref()) {
-                last_network = Some(name.clone());
-                for line in resource.net.pump_until(&resource.vm, until) {
+            if let Some(time) = network.time() {
+                let start = Instant::now();
+                // All share the time.
+                let order = round(&self.running, last_network.as_deref());
+                let all = order.map(|(name, r)| (name.as_str(), &r.net, &*r.vm));
+                let shared = crate::network::share(all, time);
+                network.took(start.elapsed(), shared.more);
+                // The next turn starts behind whoever ran last.
+                last_network = shared.last.or(last_network);
+                for (name, line) in shared.lines {
                     (self.log)(format!("[{name}] {line}"));
                 }
-                if Instant::now() >= until {
-                    break;
-                }
             }
+            rest = Some(Instant::now());
             for (name, r) in &self.running {
                 for e in r.vm.tick() {
                     (self.log)(format!("[{name}] error: {e}"));
@@ -1148,6 +1177,7 @@ impl Host {
                 let player = player_json(&p, None, self.handle.zone(p.id), self.handle.fluxer(p.id), None);
                 self.fire_all("player_joined", &[player]);
             }
+            In::Wake => {}
             In::Settle(done) => {
                 // Stop callbacks can still submit their final saves. Only then
                 // seal admission and fence all four workers.
@@ -2275,6 +2305,96 @@ fn with_weapon(player: &mut Json, weapon: Option<u64>) {
 
 /// Every entry once, from the one after `after` (which need not be there
 /// any more) round to it.
+/// The resources' thread looks around this often when nothing wakes it.
+const TICK: Duration = Duration::from_millis(20);
+
+/// Set while the resources' thread knows that something is ready for a
+/// script and has not looked yet. However many answers come meanwhile,
+/// one message wakes it.
+#[derive(Clone, Default)]
+struct Woken(Arc<AtomicBool>);
+
+impl Woken {
+    fn waker(&self, tx: &mpsc::Sender<In>) -> impl Fn() + Send + Sync + use<> {
+        let (woken, tx) = (self.0.clone(), tx.clone());
+        move || {
+            if !woken.swap(true, Ordering::AcqRel) {
+                let _ = tx.send(In::Wake);
+            }
+        }
+    }
+}
+
+/// The time one kind of callback (the database's answers, or the
+/// network's) may take of the resources' thread. Only time limits them: as
+/// many run as fit. They may take [`Turn::MOST`] at once, and it comes back
+/// at one part in [`Turn::ONE_IN`] of the time that passes: 2 ms in every
+/// 20 ms. A pass of the thread that was made for them counts as theirs
+/// too, all of it, so answers that come one by one and wake the thread
+/// each time cannot make it spin: past a tenth of its time they are taken
+/// together. Players' events, timers and what goes to the games keep the
+/// rest.
+struct Turn {
+    left: Duration,
+    /// When `left` was last counted up.
+    at: Instant,
+    /// Callbacks wait for more time.
+    more: bool,
+    /// This pass is theirs: something was ready, or was waiting.
+    theirs: bool,
+    woken: Woken,
+}
+
+impl Turn {
+    const MOST: Duration = Duration::from_millis(2);
+    /// Less than this is not worth a turn.
+    const LEAST: Duration = Duration::from_micros(250);
+    const ONE_IN: u32 = 10;
+
+    fn new(woken: Woken) -> Turn {
+        Turn { left: Turn::MOST, at: Instant::now(), more: false, theirs: false, woken }
+    }
+
+    /// The time the callbacks may take now, if it is worth a turn.
+    fn time(&mut self) -> Option<Duration> {
+        let now = Instant::now();
+        self.left = (self.left + (now - self.at) / Turn::ONE_IN).min(Turn::MOST);
+        self.at = now;
+        if self.left < Turn::LEAST {
+            // `woken` stays as it is: once set, nothing wakes the thread
+            // for this kind until it has time again.
+            self.more |= self.woken.0.load(Ordering::Acquire);
+            return None;
+        }
+        // From here on, what gets ready wakes the thread again.
+        self.theirs = self.woken.0.swap(false, Ordering::AcqRel) || self.more;
+        Some(self.left)
+    }
+
+    /// They took `time`; `more` if that ended it and some may still wait.
+    fn took(&mut self, time: Duration, more: bool) {
+        self.left = self.left.saturating_sub(time);
+        self.more = more;
+    }
+
+    /// The rest of the pass took `time`.
+    fn passed(&mut self, time: Duration) {
+        if std::mem::take(&mut self.theirs) {
+            self.left = self.left.saturating_sub(time);
+        }
+    }
+
+    /// How long until callbacks that wait have time again; a tick if none
+    /// waits.
+    fn wait(&self) -> Duration {
+        if self.more {
+            Turn::LEAST.saturating_sub(self.left) * Turn::ONE_IN
+        } else {
+            TICK
+        }
+    }
+}
+
 fn round<'a, V>(
     running: &'a BTreeMap<String, V>,
     after: Option<&str>,
@@ -2328,6 +2448,136 @@ mod wanted_tests {
         .unwrap();
         std::fs::write(dir.join("server.luau"), script).unwrap();
         TempDir(root)
+    }
+
+    /// A resource that asks twenty times, each time from the callback of
+    /// the answer before, and says how long all of it took.
+    fn chain(tag: &str, ask: &str) -> f64 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let script = format!(
+            "local PORT, n, t0 = {port}, 0, now()
+            local function step()
+                n = n + 1
+                if n > 20 then print('CHAIN:' .. (now() - t0)) return end
+                {ask}
+            end
+            step()"
+        );
+        let root = temp_resource(tag, &script);
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut asked = [0; 1024];
+                let _ = stream.read(&mut asked);
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            }
+        });
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = ServerOptions {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            max_players: 8,
+            ..Default::default()
+        };
+        let server = rt.block_on(start(options, |_| {})).unwrap();
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log_sink = logs.clone();
+        let dir = root.0.join("resources");
+        let net = crate::network::Settings {
+            allow: vec![format!("127.0.0.1:{port}")],
+            local_per_second: 1000,
+            ..Default::default()
+        };
+        let resources = Resources::configured(
+            crate::database::Engine::new(dir.join("../data"), Default::default()),
+            crate::network::Engine::new(Some(net)).unwrap(),
+            &server,
+            dir,
+            Admins::default(),
+            Default::default(),
+            false,
+            move |line| log_sink.lock().unwrap().push(line),
+        );
+        let until = Instant::now() + Duration::from_secs(10);
+        let took = loop {
+            let said = logs.lock().unwrap().iter().find_map(|l| {
+                l.split_once("CHAIN:").map(|(_, t)| t.trim().parse::<f64>().unwrap())
+            });
+            if let Some(took) = said {
+                break took;
+            }
+            assert!(Instant::now() < until, "{:?}", logs.lock().unwrap());
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(resources.settle(Duration::from_secs(2)));
+        drop((resources, server));
+        took
+    }
+
+    #[test]
+    fn callbacks_get_a_tenth_of_the_time_and_a_flood_wakes_the_thread_once() {
+        let (tx, rx) = mpsc::channel();
+        let woken = Woken::default();
+        let wake = woken.waker(&tx);
+        let flood = || (0..1000).for_each(|_| wake());
+        let mut turn = Turn::new(woken);
+        // However many are ready, one message wakes the thread.
+        flood();
+        assert_eq!(rx.try_iter().count(), 1);
+        assert_eq!(turn.wait(), TICK);
+        // It looks, with all its time. The callbacks take little, but the
+        // pass was made for them: the rest of it is theirs too.
+        let time = turn.time().unwrap();
+        assert!(time > Turn::MOST - Turn::LEAST && time <= Turn::MOST, "{time:?}");
+        turn.took(Duration::from_micros(100), false);
+        turn.passed(Duration::from_micros(400));
+        let left = turn.left;
+        assert!(left <= Turn::MOST - Duration::from_micros(500), "{left:?}");
+        // A pass for something else is not: a player's event, a tick.
+        assert!(turn.time().is_some());
+        turn.took(Duration::ZERO, false);
+        turn.passed(Duration::from_micros(400));
+        assert!(turn.left >= left, "{:?}", turn.left);
+        // They use their time up.
+        let time = turn.time().unwrap();
+        turn.took(time, true);
+        // What gets ready now wakes the thread again, once. It has no time
+        // for it:
+        flood();
+        assert_eq!(rx.try_iter().count(), 1);
+        assert!(turn.time().is_none());
+        // so nothing wakes it for more until it had some: it sleeps, and for
+        // no longer than it takes to earn the least worth a turn.
+        flood();
+        assert_eq!(rx.try_iter().count(), 0);
+        let wait = turn.wait();
+        assert!(!wait.is_zero() && wait <= Turn::LEAST * Turn::ONE_IN, "{wait:?}");
+        std::thread::sleep(wait);
+        let time = turn.time().unwrap();
+        assert!(time >= Turn::LEAST && time < Turn::MOST, "{time:?}");
+        flood();
+        assert_eq!(rx.try_iter().count(), 1);
+        // Nothing left to run: back to the tick.
+        turn.took(Duration::ZERO, false);
+        assert_eq!(turn.wait(), TICK);
+    }
+
+    // Without being woken, each answer waits for the next tick: twenty of
+    // them take 0.4 s.
+    #[test]
+    fn a_reply_wakes_the_thread_for_its_callback() {
+        let took = chain(
+            "wake-http",
+            "http.request('http://127.0.0.1:' .. PORT .. '/', step)",
+        );
+        assert!(took < 0.3, "twenty requests, one after another: {took} s");
+    }
+
+    #[test]
+    fn a_database_answer_wakes_the_thread_for_its_callback() {
+        let took = chain("wake-db", "db.scalar('SELECT 1', step)");
+        assert!(took < 0.3, "twenty queries, one after another: {took} s");
     }
 
     #[test]
@@ -2791,7 +3041,7 @@ end)
                     false,
                     Box::new(move |line| log_sink.lock().unwrap().push(line)),
                 )
-                .run(rx, warnings)
+                .run(rx, warnings, Default::default())
             })
             .expect("test resources thread");
         let resources = Resources { tx };

@@ -44,6 +44,10 @@ nanomp3-core = { version = "=0.2.0", default-features = false }
 opus-pure = "=0.2.4"
 
 [dev-dependencies]
+# A test peer with a small receive buffer (network::measure).
+socket2 = "0.6"
+# A connection in memory for a test (network::ws_tests).
+tokio = { version = "1.47", features = ["io-util"] }
 # A certificate for the local HTTPS test server.
 rcgen = { version = "0.14", default-features = false, features = ["ring", "crypto"] }
 

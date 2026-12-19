@@ -20,13 +20,24 @@ use super::{Engine, Session, Settings, http};
 /// A WebSocket server on 127.0.0.1. What it does depends on the path asked
 /// for; `seen` keeps the request's head (lowercase) and the close codes it
 /// got (`close 1000`).
-struct Peer {
-    port: u16,
+pub(super) struct Peer {
+    pub(super) port: u16,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
-fn peer(tls: Option<Arc<rustls::ServerConfig>>) -> Peer {
+pub(super) fn peer(tls: Option<Arc<rustls::ServerConfig>>) -> Peer {
+    peer_with(tls, false)
+}
+
+/// `narrow`: the server's kernel takes little it has not read, so what is
+/// sent to it while it does not read stays with the sender on any system.
+fn peer_with(tls: Option<Arc<rustls::ServerConfig>>, narrow: bool) -> Peer {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    if narrow {
+        socket2::SockRef::from(&listener)
+            .set_recv_buffer_size(4096)
+            .unwrap();
+    }
     listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -95,10 +106,36 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, seen: Arc<Mutex<Vec
                     .await;
             }
         }
+        "/eights" => {
+            for i in 0..200 {
+                let _ = ws
+                    .send(Message::text(format!("{i:04}{}", "x".repeat(7996))))
+                    .await;
+            }
+        }
         "/many" => {
             for i in 0..200 {
                 let _ = ws.send(Message::text(i.to_string())).await;
             }
+        }
+        "/burst" => {
+            // As a peer with one thread does: all it has to say first, and
+            // only then what it was sent.
+            for i in 0..BURST {
+                if ws
+                    .send(Message::text(format!("{i:04}{}", "x".repeat(59996))))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            while let Some(Ok(m)) = ws.next().await {
+                if let Message::Text(t) = m {
+                    seen.lock().unwrap().push(format!("got {}", &t[..4]));
+                }
+            }
+            return;
         }
         "/mute" => {
             // Never reads again: pings go unanswered.
@@ -121,6 +158,10 @@ async fn serve<S: AsyncRead + AsyncWrite + Unpin>(stream: S, seen: Arc<Mutex<Vec
         }
     }
 }
+
+/// Messages each way in a burst: more than the kernels between two ends
+/// that do not read take.
+const BURST: usize = 100;
 
 /// What the scripts below record: every callback as a line in `log`.
 const H: &str = "log = {}
@@ -389,7 +430,7 @@ fn a_resource_sends_at_most_messages_per_second() {
     let p = peer(None);
     let vm = vm("r");
     let settings = Settings {
-        messages_per_second: 2,
+        local_messages_per_second: 2,
         ..allow(p.port)
     };
     let session = engine(settings).bind(&vm).unwrap();
@@ -406,7 +447,7 @@ fn a_resource_sends_at_most_messages_per_second() {
     let r = vm.eval("return r").unwrap();
     assert!(
         r[2].as_str().unwrap().contains(
-            "rate limited: more than 2 messages a second ([network] messages_per_second)"
+            "rate limited: more than 2 messages a second ([network] local_messages_per_second)"
         ),
         "{r}"
     );
@@ -554,6 +595,164 @@ fn a_peer_that_never_answers_is_given_up_and_one_that_does_is_kept() {
     assert_eq!(log(&vm), ["open"]);
 }
 
+/// A hundred large sends at once.
+fn bursting(port: u16) -> Settings {
+    Settings {
+        local_messages_per_second: 1000,
+        send_queue: 128,
+        ..allow(port)
+    }
+}
+
+const BURSTS: &str = "open = function()
+    table.insert(log, 'open')
+    for i = 0, 99 do assert(sock.send(string.format('%04d', i) .. string.rep('o', 59996))) end
+end,
+message = function(t) table.insert(log, t:sub(1, 4)) end";
+
+#[test]
+fn both_sides_may_send_a_burst_before_either_reads() {
+    let p = peer_with(None, true);
+    let vm = vm("r");
+    let session = quick(bursting(p.port)).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{H} sock = ws.connect('ws://127.0.0.1:{}/burst', H({{ {BURSTS} }}))",
+            p.port
+        ),
+    )
+    .unwrap();
+    let numbers =
+        |prefix: &str| -> Vec<String> { (0..BURST).map(|i| format!("{prefix}{i:04}")).collect() };
+    // What the server sent, all of it and in order, while our own sends
+    // waited for it to read.
+    let got = run(&vm, &session, 1 + BURST).0;
+    let want: Vec<String> = std::iter::once("open".to_owned())
+        .chain(numbers(""))
+        .collect();
+    assert_eq!(got, want);
+    // And ours, once it read.
+    let start = Instant::now();
+    let seen = || -> Vec<String> {
+        let s = p.seen.lock().unwrap();
+        s.iter()
+            .filter(|l| l.starts_with("got "))
+            .cloned()
+            .collect()
+    };
+    while seen().len() < BURST && start.elapsed() < Duration::from_secs(5) {
+        session.pump_until(&vm, Instant::now() + Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(seen(), numbers("got "));
+    assert_eq!(log(&vm), want, "still open");
+}
+
+/// The other end of a connection in memory that holds 4 KiB: what it has
+/// not read stays with us, on any system. (Between two programs on one
+/// machine the kernels take megabytes at once, whatever the reader does.)
+/// It takes 2 KiB every 50 ms, so 60000 bytes and a frame's 8 in front are
+/// on their way for 1.4 s, and says nothing meanwhile, no pong either. Then
+/// it says `done`.
+async fn sip(mut peer: tokio::io::DuplexStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let (mut got, mut some) = (0, [0; 2048]);
+    while got < 60008 {
+        match peer.read(&mut some).await {
+            Ok(n) if n > 0 => got += n,
+            _ => return,
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    // A text frame, whole and unmasked as a server's is.
+    let _ = peer.write_all(b"\x81\x04done").await;
+    while matches!(peer.read(&mut some).await, Ok(n) if n > 0) {}
+}
+
+#[test]
+fn a_message_taken_slowly_but_steadily_arrives_whole() {
+    use super::ws::{End, Event, Limits, Shut, Watched, talk};
+    use super::{Budget, Paid};
+    use tokio::sync::{Semaphore, mpsc, oneshot};
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (ours, theirs) = tokio::io::duplex(4096);
+        tokio::spawn(sip(theirs));
+        let stream = MaybeTlsStream::Plain(Watched::new(ours));
+        let mut ws = WebSocketStream::from_raw_socket(stream, Role::Client, None).await;
+        // A quiet socket is pinged after 0.1 s and given up after 0.3 s.
+        let limits = Limits {
+            message_bytes: 64 << 10,
+            timeout: Duration::from_secs(5),
+            beat: Beat {
+                ping_after: Duration::from_millis(100),
+                dead_after: Duration::from_millis(300),
+            },
+        };
+        let budget = Budget::new(1 << 20, Arc::new(Semaphore::new(1 << 20)), 1 << 20);
+        let (events, mut heard) = mpsc::channel(8);
+        let events = super::ws::Told::new(events, super::Wake::default());
+        let (send, mut out) = mpsc::channel(8);
+        let (shut, mut shutting) = oneshot::channel();
+        let text = "o".repeat(60000);
+        let hold = budget.try_take(text.len()).unwrap();
+        send.send(Paid::new(text, hold)).await.unwrap();
+        let start = Instant::now();
+        // It arrived whole, and the socket was open all the while: only
+        // then does the other side answer, and `talk` has not ended.
+        tokio::select! {
+            end = talk(&mut ws, &limits, &budget, &events, &mut out, &mut shutting) => {
+                panic!("ended after {:?}: {end:?}", start.elapsed())
+            }
+            event = heard.recv() => match event {
+                Some(Event::Message(m)) => assert_eq!(*m, "done"),
+                other => panic!("{other:?}"),
+            },
+        }
+        assert!(
+            start.elapsed() > Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        // Until the script closes it.
+        let _ = shut.send(Shut {
+            code: 1000,
+            reason: String::new(),
+            going_away: false,
+        });
+        let end = talk(&mut ws, &limits, &budget, &events, &mut out, &mut shutting).await;
+        assert!(matches!(end, End::Shut(_)), "{end:?}");
+    });
+}
+
+#[test]
+fn a_peer_that_never_reads_what_is_sent_is_given_up() {
+    let p = peer_with(None, true);
+    let vm = vm("r");
+    let session = quick(bursting(p.port)).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!(
+            "{H} sock = ws.connect('ws://127.0.0.1:{}/mute', H({{ {BURSTS} }}))",
+            p.port
+        ),
+    )
+    .unwrap();
+    let got = run(&vm, &session, 3).0;
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got[1].contains("error:no answer for 0.3 s"), "{got:?}");
+    assert!(starts(&got[2], "close:1006:"), "{got:?}");
+    // What was still to go is let go with the socket.
+    assert_eq!(session.held(), (0, 0));
+}
+
 #[test]
 fn messages_wait_for_the_script_and_none_are_lost() {
     let p = peer(None);
@@ -609,9 +808,10 @@ fn requests_and_sockets_take_turns_in_a_busy_resource() {
     assert!(log(&vm).len() >= 20, "the socket was heard: {:?}", log(&vm));
 }
 
-/// What an open socket of `tight` holds to read its next message: two
-/// messages of 16 KiB (one being put together, one frame) and 64 KiB.
-const READING: usize = 2 * (16 << 10) + (64 << 10);
+/// What an open socket of `tight` counts for as long as it lives.
+fn socket() -> usize {
+    tight(Vec::new()).socket()
+}
 
 #[test]
 fn messages_wait_for_room_in_the_byte_budget_and_none_are_lost() {
@@ -630,17 +830,87 @@ fn messages_wait_for_room_in_the_byte_budget_and_none_are_lost() {
         ),
     )
     .unwrap();
-    // Nobody pumps: 200 messages of 4000 bytes wait, as many as fit.
+    // Nobody pumps: of 200 messages of 4000 bytes, as many wait as the
+    // script's queue takes, each counted past the socket's own.
     std::thread::sleep(Duration::from_millis(300));
     let (own, _) = session.held();
-    assert!(own > READING, "{own}");
+    assert!(own >= socket() + 60 * 4000, "{own}");
     let (got, _) = run(&vm, &session, 201);
     let want: Vec<String> = std::iter::once("open".to_owned())
         .chain((0..200).map(|i| format!("{i:04}:4000")))
         .collect();
     assert_eq!(got, want);
-    // All handed over; the socket still holds what it may read next.
-    assert_eq!(session.held(), (READING, READING));
+    // All handed over; the socket still counts its own.
+    assert_eq!(session.held(), (socket(), socket()));
+}
+
+#[test]
+fn a_message_that_does_not_fit_waits_for_room_and_none_are_lost() {
+    let p = peer(None);
+    let big = site(|_| reply("200 OK", &[], &"x".repeat(2 << 20)));
+    let small = site(|_| reply("200 OK", &[], &"x".repeat(200_000)));
+    let vm = vm("r");
+    let mut settings = tight(vec![
+        format!("127.0.0.1:{}", p.port),
+        format!("127.0.0.1:{}", big.port),
+        format!("127.0.0.1:{}", small.port),
+    ]);
+    settings.response_bytes = 2 << 20;
+    settings.queued_bytes = settings.need(settings.open, settings.sockets);
+    let budget = settings.queued_bytes;
+    let session = engine(settings).bind(&vm).unwrap();
+    // Nobody pumps. Replies fill the budget up to a socket and about
+    // 350 KiB: fewer messages of 8000 bytes than the script's queue takes.
+    vm.load(
+        "s",
+        &format!(
+            "{H} replies = 0
+            for i = 1, 3 do http.request('http://127.0.0.1:{}/', function() replies += 1 end) end",
+            big.port
+        ),
+    )
+    .unwrap();
+    let held = |least: usize| {
+        let start = Instant::now();
+        while session.held().0 < least && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        session.held().0
+    };
+    assert!(held(3 * (2 << 20)) < 3 * (2 << 20) + 1000);
+    vm.load(
+        "t",
+        &format!(
+            "http.request('http://127.0.0.1:{}/', function() replies += 1 end)",
+            small.port
+        ),
+    )
+    .unwrap();
+    let full = held(3 * (2 << 20) + 200_000);
+    vm.load(
+        "u",
+        &format!(
+            "ws.connect('ws://127.0.0.1:{}/eights', H({{ message = function(t)
+                table.insert(log, t:sub(1, 4) .. ':' .. #t)
+            end }}))",
+            p.port
+        ),
+    )
+    .unwrap();
+    // The socket's own, then messages until one more does not fit: that
+    // one waits, given what is free, and the socket reads no further.
+    let own = held(budget);
+    assert_eq!(own, budget);
+    let waiting = (own - full - socket()) / 8000;
+    assert!((35..50).contains(&waiting), "{waiting}");
+    let (got, _) = run(&vm, &session, 201);
+    let want: Vec<String> = std::iter::once("open".to_owned())
+        .chain((0..200).map(|i| format!("{i:04}:8000")))
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(vm.eval("return replies").unwrap(), json!(4));
+    assert_eq!(session.held(), (socket(), socket()));
 }
 
 #[test]
@@ -656,7 +926,51 @@ fn an_open_socket_counts_what_it_may_read_before_it_reads() {
     )
     .unwrap();
     assert_eq!(run(&vm, &session, 1).0, ["open"]);
-    assert_eq!(session.held(), (READING, READING));
+    assert_eq!(session.held(), (socket(), socket()));
+}
+
+// A message in the queue takes more than its text: its place there. A
+// thousand of one byte each are far more than a thousand bytes.
+#[test]
+fn a_message_waiting_to_go_out_counts_its_place_in_the_queue() {
+    // What a place takes: the message with its room, and its part of the
+    // block of 32 the queue keeps them in.
+    assert!(std::mem::size_of::<super::ws::Out>() + 8 <= super::QUEUED);
+    // The handshake never ends: what is sent waits in the queue.
+    let port = silent();
+    let vm = vm("r");
+    let session = engine(allow(port)).bind(&vm).unwrap();
+    vm.load(
+        "s",
+        &format!("{H} s = ws.connect('ws://127.0.0.1:{port}/', H())"),
+    )
+    .unwrap();
+    let before = session.held();
+    vm.load("t", "for i = 1, 1000 do assert(s.send('x')) end")
+        .unwrap();
+    let after = session.held();
+    let each = 1 + super::QUEUED;
+    assert_eq!(after.0 - before.0, 1000 * each);
+    assert_eq!(after.1 - before.1, 1000 * each);
+}
+
+#[test]
+fn an_open_socket_stays_counted_while_its_messages_wait() {
+    let p = peer(None);
+    let vm = vm("r");
+    let session = engine(tight(vec![format!("127.0.0.1:{}", p.port)]))
+        .bind(&vm)
+        .unwrap();
+    vm.load(
+        "s",
+        &format!("{H} ws.connect('ws://127.0.0.1:{}/many', H())", p.port),
+    )
+    .unwrap();
+    // Nobody pumps: the script's queue fills with short messages and the
+    // socket stops reading. Its connection and buffers are still there.
+    std::thread::sleep(Duration::from_millis(300));
+    let (own, all) = session.held();
+    assert!(own >= socket() && all >= socket(), "{own} {all}");
 }
 
 #[test]
@@ -664,16 +978,19 @@ fn send_is_refused_when_the_byte_budget_is_full() {
     // The handshake never ends: what is sent waits in the queue.
     let port = silent();
     let vm = vm("r");
-    let session = engine(tight(vec![format!("127.0.0.1:{port}")]))
-        .bind(&vm)
-        .unwrap();
-    // Each message counts twice: the text, and its frame while it is written.
+    let settings = Settings {
+        send_queue: 1024,
+        ..tight(vec![format!("127.0.0.1:{port}")])
+    };
+    // What is left once the socket and its handshake are counted.
+    let left = settings.queued_bytes - settings.socket() - super::LINE;
+    let session = engine(settings).bind(&vm).unwrap();
     vm.load(
         "s",
         &format!(
             "{H} s = ws.connect('ws://127.0.0.1:{port}/', H())
             sent, why = 0, nil
-            for i = 1, 40 do
+            for i = 1, 1000 do
                 local ok, w = s.send(string.rep('x', 16000))
                 if not ok then why = w break end
                 sent += 1
@@ -681,8 +998,10 @@ fn send_is_refused_when_the_byte_budget_is_full() {
         ),
     )
     .unwrap();
-    // 608 KiB less the handshake's 64 KiB and some, in pieces of 32000.
-    assert_eq!(vm.eval("return sent").unwrap(), json!(17));
+    assert_eq!(
+        vm.eval("return sent").unwrap(),
+        json!(left / (16000 + super::QUEUED))
+    );
     let why = vm.eval("return why").unwrap();
     assert!(
         why.as_str().unwrap().contains("([network] queued_bytes)"),
@@ -760,7 +1079,7 @@ fn socket_settings_are_checked_before_the_start() {
                 messages_per_second: 0,
                 ..Settings::default()
             },
-            "messages_per_second must be 1 to 1000",
+            "messages_per_second must be 1 to 20000",
         ),
         (
             Settings {
@@ -781,6 +1100,6 @@ fn socket_settings_are_checked_before_the_start() {
             d.messages_per_second,
             d.send_queue
         ),
-        (4, 64 << 10, 50, 64)
+        (4, 64 << 10, 50, 1024)
     );
 }

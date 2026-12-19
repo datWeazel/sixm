@@ -364,7 +364,9 @@ another scheme stops startup. Names are compared in lowercase.
 **Public hosts are always encrypted.** A script reaches a host on the internet
 only with `https://` or `wss://`, and its certificate must be valid. An
 unencrypted entry for a public host, such as `http://example.com`, stops
-startup. Unencrypted `http://` and `ws://` work only to your own machine and
+startup. Each `https://` request and `wss://` socket does a full TLS
+handshake: the server keeps no session tickets, because a host chooses their
+size and they would stay in memory outside `queued_bytes`. Unencrypted `http://` and `ws://` work only to your own machine and
 local network, and only to addresses you list word for word.
 
 **Your own machine and network need their address.** `localhost`, `127.0.0.1`
@@ -407,24 +409,32 @@ once when a host is refused for a resource, with the reason. Once means once
 while the server runs: restarting the resource doesn't say it again.
 
 Limits, each for one resource unless it says otherwise. A request over one
-fails with status 0, a socket with an error. The whole server has at most 64
+fails with status 0, a socket with an error. The whole server has at most 128
 requests and 64 WebSockets open at once.
+
+Local and private addresses have rates of their own (`local_per_second`,
+`local_messages_per_second`). They are your own services, such as a game core
+next to the server, and may be asked far more often than a host on the
+internet, which a script that runs away must not flood. The
+[network guide](../modding/network.md#your-own-service) has measured numbers.
 
 | Key | Type | Default | Allowed values and effect | Example value |
 | --- | --- | --- | --- | --- |
 | `network.allow` | list | empty | Entries every resource may reach, as above. | `["discord.com"]` |
 | `network.resources` | table | empty | `[network.resources]`: a resource name to the entries only it may reach. | `bridge = ["127.0.0.1:4000"]` |
-| `network.open` | number | 16 | 1 to 64. Requests one resource may have open at once. | `8` |
-| `network.per_second` | number | 10 | 1 to 1000. Requests one resource may start in a second. | `5` |
-| `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. For a WebSocket, its opening: address and headers. | `65536` |
+| `network.open` | number | 16 | 1 to 128. Requests one resource may have open at once: requests a second × the seconds one takes. Each counts 1112 KiB of `queued_bytes` while it is open. More than that wait in line for a free connection, in call order, within `timeout_ms` from the call; at most 256 of a resource are under way or waiting. All resources together have 128 open, given in the order they are asked for. | `8` |
+| `network.per_second` | number | 10 | 1 to 5000. Requests one resource may start in a second to hosts that are not local or private. | `5` |
+| `network.local_per_second` | number | 1000 | 1 to 5000. Requests one resource may start in a second to local and private addresses. | `2000` |
+| `network.request_bytes` | number | 1048576 (1 MiB) | 1024 to 67108864. The most a request may send: address, headers and body. For a WebSocket, its opening: address and headers. The headers alone are at most 64 KiB, whatever this is. | `65536` |
 | `network.response_bytes` | number | 4194304 (4 MiB) | 1024 to 67108864. The most of a reply's body taken; a larger one fails. | `1048576` |
 | `network.timeout_ms` | number | 30000 | 1000 to 300000. The longest one request may take, all of it: finding the host, connecting, redirects and the reply. For a WebSocket, the longest opening it may take. | `10000` |
 | `network.sockets` | number | 4 | 1 to 16. WebSockets one resource may have open at once. | `2` |
 | `network.message_bytes` | number | 65536 (64 KiB) | 1024 to 16777216. The most one WebSocket message may hold, sent or received. A larger one to send is refused; a larger one received closes the socket. | `1048576` |
-| `network.messages_per_second` | number | 50 | 1 to 1000. WebSocket messages one resource may send in a second, all its sockets together. | `20` |
-| `network.send_queue` | number | 64 | 1 to 1024. Messages waiting to go out on one WebSocket. When it is full, `send` returns `false`. | `256` |
-| `network.queued_bytes` | number | 33554432 (32 MiB) | 65536 to 1073741824. The bytes one resource may have in memory for the network: requests not yet answered, replies (headers and body) and messages not yet handed to its scripts, messages not yet sent (counted twice: the text and its frame), and what each connection may read before it is known (64 KiB per request, 2 × `message_bytes` + 64 KiB per open WebSocket). When it is full, replies and messages wait to be read (the other side waits), and a new request or `send` is refused. Must be at least `open` × 64 KiB + `sockets` × (2 × `message_bytes` + 64 KiB) + the largest request (plus 64 KiB) or reply, so a reply always fits in the end; the start says the number when it is too small. | `67108864` |
-| `network.server_queued_bytes` | number | 268435456 (256 MiB) | 65536 to 4294967296. The same for all resources together. Must be at least `queued_bytes`, and the same sum for the server's 64 requests and 64 WebSockets. | `536870912` |
+| `network.messages_per_second` | number | 50 | 1 to 20000. WebSocket messages one resource may send in a second to hosts that are not local or private, all those sockets together. | `20` |
+| `network.local_messages_per_second` | number | 10000 | 1 to 20000. WebSocket messages one resource may send in a second to local and private addresses, all those sockets together. | `20000` |
+| `network.send_queue` | number | 1024 | 1 to 1024. Messages waiting to go out on one WebSocket: what a script sends in one go has to fit. When it is full, `send` returns `false`. | `256` |
+| `network.queued_bytes` | number | 33554432 (32 MiB) | 65536 to 1073741824. The bytes one resource may have in memory for the network, each counted for as long as it is in use. An open request: 1112 KiB for its connection (what the HTTP and TLS code may buffer at the limits the server sets) until the connection is gone, and its headers and body until the reply's head is in. A WebSocket, from `ws.connect` until it has closed: 384 KiB + the larger of 448 KiB and 7 × `message_bytes` + 202 KiB (1034 KiB by default), for its connection and the messages being read and written. Replies (headers and body) and messages not yet handed to its scripts, and messages not yet sent, at their size and 64 bytes each. A request that waits in line for a free connection: its headers, body and 8 KiB; all that wait may take what `queued_bytes` has beyond the least below (about 6 MiB with the defaults; with exactly the least, no request can wait and one over `open` is refused), and on the whole server what `server_queued_bytes` has beyond its least. When it is full, replies and messages wait to be read (the other side waits), and a new request, WebSocket or `send` is refused. Must be at least `open` × 1112 KiB + `sockets` × the WebSocket's count + `response_bytes` + 200 KiB, so a reply always fits in the end: about 25.6 MiB with the defaults. These counts are upper limits: a test measures them against the allocator, and an idle WebSocket really takes about 20 KiB. The start says the number when it is too small. | `67108864` |
+| `network.server_queued_bytes` | number | 268435456 (256 MiB) | 65536 to 4294967296. The same for all resources together. Must be at least `response_bytes` more than `queued_bytes`, and than the same sum for the server's 128 requests and 64 WebSockets: about 211.8 MiB with the defaults. The `response_bytes` are set aside for the one reply that may be copied at a time while it is read. | `536870912` |
 
 The settings are read at start: change them, then restart.
 
