@@ -841,6 +841,24 @@ pub(super) fn tight(allow: Vec<String>) -> Settings {
     s
 }
 
+/// Waits up to 5 s until what `session` holds (the resource's bytes and
+/// the server's) passes `ok`, and returns it as it last was. The network
+/// has its own thread: how soon it got there depends on the machine, so a
+/// test waits for it rather than for a fixed time.
+pub(super) fn held_once(
+    session: &super::Session,
+    ok: impl Fn(usize, usize) -> bool,
+) -> (usize, usize) {
+    let start = Instant::now();
+    loop {
+        let (own, all) = session.held();
+        if ok(own, all) || start.elapsed() >= Duration::from_secs(5) {
+            return (own, all);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Pumps until the script's `got` has `n` entries or 5 s passed.
 fn until_got(vm: &Vm, session: &super::Session, n: usize) -> Json {
     let start = Instant::now();
@@ -871,10 +889,9 @@ fn replies_wait_for_room_in_the_byte_budget_and_none_is_lost() {
     .unwrap();
     // Nobody pumps. With four connections open there is room for two
     // replies: the others wait until a connection is gone.
-    std::thread::sleep(Duration::from_millis(500));
-    let (own, all) = session.held();
-    // All read by now, each counted as it waits for its script, and no
+    // Once all are read: each counted as it waits for its script, and no
     // connection left.
+    let (own, all) = held_once(&session, |own, _| (4_000_000..4_010_000).contains(&own));
     assert!((4_000_000..4_010_000).contains(&own), "{own}");
     assert_eq!(all, own);
     assert_eq!(
@@ -968,8 +985,7 @@ fn reply_headers_count_in_the_byte_budget() {
     )
     .unwrap();
     // Nobody pumps: the reply waits for its script, headers and all.
-    std::thread::sleep(Duration::from_millis(300));
-    let (own, _) = session.held();
+    let (own, _) = held_once(&session, |own, _| own >= 30_000);
     assert!(own >= 30_000, "{own}");
     assert_eq!(until_got(&vm, &session, 1), json!([30000]));
     assert_eq!(session.held(), (0, 0));
@@ -1048,8 +1064,7 @@ fn a_request_body_stays_counted_while_its_connection_holds_it() {
     )
     .unwrap();
     // More than the two ends' socket buffers take: most of it can't be sent.
-    std::thread::sleep(Duration::from_millis(500));
-    let (own, all) = session.held();
+    let (own, all) = held_once(&session, |own, all| own >= BODY && all >= BODY);
     assert!(own >= BODY && all >= BODY, "{own} {all}");
     session.stop();
     let start = Instant::now();
@@ -1183,8 +1198,7 @@ fn a_reply_without_a_length_counts_what_it_holds_once_read() {
     .unwrap();
     // Nobody pumps. Room for `response_bytes` was taken to read it; what
     // waits for the script is its 5000 bytes and a header.
-    std::thread::sleep(Duration::from_millis(300));
-    let (own, _) = session.held();
+    let (own, _) = held_once(&session, |own, _| (5000..5200).contains(&own));
     assert!((5000..5200).contains(&own), "{own}");
     assert_eq!(until_got(&vm, &session, 1), json!([5000]));
     assert_eq!(session.held(), (0, 0));
@@ -1214,8 +1228,7 @@ fn reply_headers_are_counted_as_the_script_gets_them() {
     )
     .unwrap();
     // Nobody pumps: the reply waits for its script.
-    std::thread::sleep(Duration::from_millis(300));
-    let (own, _) = session.held();
+    let (own, _) = held_once(&session, |own, _| own >= 120_000);
     assert!(own >= 120_000, "{own}");
     assert_eq!(until_got(&vm, &session, 1), json!([120000]));
     assert_eq!(session.held(), (0, 0));
@@ -1444,8 +1457,9 @@ fn answers_messages_and_refusals_take_turns_when_all_have_work() {
         ),
     )
     .unwrap();
-    ready(9);
-    std::thread::sleep(Duration::from_millis(300));
+    // Ready: each answer and the refusal said so once, and the socket once
+    // for each of the 64 events its queue holds (its open and 63 messages).
+    ready(8 + 1 + 64);
     // One turn with all three ready: each kind comes within the first
     // three, so none waits for the others to run dry.
     session.pump_until(&vm, Instant::now() + Duration::from_millis(500));

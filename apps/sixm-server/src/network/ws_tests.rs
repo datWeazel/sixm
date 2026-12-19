@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
-use super::tests::{engine, localhost_cert, reply, silent, site, tight, vm};
+use super::tests::{engine, held_once, localhost_cert, reply, silent, site, tight, vm};
 use super::ws::Beat;
 use super::{Engine, Session, Settings, http};
 
@@ -832,8 +832,7 @@ fn messages_wait_for_room_in_the_byte_budget_and_none_are_lost() {
     .unwrap();
     // Nobody pumps: of 200 messages of 4000 bytes, as many wait as the
     // script's queue takes, each counted past the socket's own.
-    std::thread::sleep(Duration::from_millis(300));
-    let (own, _) = session.held();
+    let (own, _) = held_once(&session, |own, _| own >= socket() + 60 * 4000);
     assert!(own >= socket() + 60 * 4000, "{own}");
     let (got, _) = run(&vm, &session, 201);
     let want: Vec<String> = std::iter::once("open".to_owned())
@@ -968,8 +967,7 @@ fn an_open_socket_stays_counted_while_its_messages_wait() {
     .unwrap();
     // Nobody pumps: the script's queue fills with short messages and the
     // socket stops reading. Its connection and buffers are still there.
-    std::thread::sleep(Duration::from_millis(300));
-    let (own, all) = session.held();
+    let (own, all) = held_once(&session, |own, all| own >= socket() && all >= socket());
     assert!(own >= socket() && all >= socket(), "{own} {all}");
 }
 
