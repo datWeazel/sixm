@@ -56,6 +56,12 @@ const WS_OURS: &[&str] = &[
 
 type Outcome = (Result<Response, String>, Vec<String>);
 
+/// The kinds of callback a session runs, in turn.
+const ANSWERS: usize = 0;
+const SOCKETS: usize = 1;
+/// Then refusals.
+const KINDS: usize = 3;
+
 enum State {
     Ready(Outcome),
     Waiting(oneshot::Receiver<Outcome>, tokio::task::AbortHandle),
@@ -63,9 +69,9 @@ enum State {
 
 type Queue = Rc<RefCell<VecDeque<(Function, State)>>>;
 /// Requests that were refused before they started, with why. Apart from
-/// the queue: their callbacks run when no answer and no socket has
-/// anything ready, so a script that asks for more than it may never slows
-/// down what it did get.
+/// the queue, so they take their own turn: a script that asks for more
+/// than it may slows down what it did get by one callback in three at most,
+/// and a refusal never waits for the answers and sockets to run dry.
 type Refused = Rc<RefCell<VecDeque<(Function, String)>>>;
 
 /// One running resource's requests and sockets.
@@ -75,9 +81,9 @@ pub struct Session {
     socks: Socks,
     /// The socket asked first next time, so a busy one doesn't hold the rest.
     turn: Cell<usize>,
-    /// Whether a socket's event goes before a request's callback next, so
-    /// neither kind holds the other up.
-    sockets_next: Cell<bool>,
+    /// The kind of callback asked first next time (`ANSWERS`, `SOCKETS`
+    /// or refusals), so no kind holds up the others.
+    kind_next: Cell<usize>,
     /// None with the network off. Only the tests look at it.
     #[cfg_attr(not(test), allow(dead_code))]
     budget: Option<Budget>,
@@ -112,14 +118,17 @@ impl Session {
 
     /// Runs callbacks until `until`, or until nothing is ready. Time is the
     /// only limit: how many fit depends on what the script does in them.
-    /// Requests and sockets take turns; refusals come when neither has
-    /// anything. Returns the lines for the owner's log, whether the time
-    /// ended it, so that more may be ready, and whether any callback ran.
+    /// Answers, sockets and refusals take turns, so none waits for the
+    /// others to run dry. Returns the lines for the owner's log, whether
+    /// the time ended it, so that more may be ready, and whether any
+    /// callback ran.
     pub fn pump(&self, vm: &Vm, until: Instant) -> (Vec<String>, bool, bool) {
         let mut lines = Vec::new();
         let mut ran = false;
-        // Whether each kind may still have something.
-        let (mut requests, mut sockets) = (true, true);
+        // Whether each kind may still have something in this turn. One
+        // that had nothing is asked again in the next: what comes meanwhile
+        // wakes the loop.
+        let mut open = [true; KINDS];
         // Only the refusals there are now: one that a callback here earns
         // comes in a later turn, never during the call that earned it.
         let mut refusals = self.refused.borrow().len();
@@ -127,46 +136,50 @@ impl Session {
             if Instant::now() >= until {
                 return (lines, true, ran);
             }
-            if sockets && (self.sockets_next.get() || !requests) {
-                let Some((sock, event)) = self.next_event() else {
-                    sockets = false;
-                    continue;
-                };
-                if let Event::Log(line) = event {
-                    lines.push(line);
-                    continue;
+            let first = self.kind_next.get();
+            let Some(kind) = (0..KINDS).map(|k| (first + k) % KINDS).find(|&k| open[k]) else {
+                return (lines, false, ran);
+            };
+            match kind {
+                ANSWERS => {
+                    let Some((cb, (result, notes))) = self.next() else {
+                        open[kind] = false;
+                        continue;
+                    };
+                    lines.extend(notes);
+                    if let Err(e) = deliver(vm, cb, result) {
+                        lines.push(format!("http callback: {e}"));
+                    }
                 }
-                self.sockets_next.set(false);
-                ran = true;
-                if let Err(e) = dispatch(vm, &sock, event) {
-                    lines.push(format!("ws callback: {e}"));
+                SOCKETS => {
+                    let Some((sock, event)) = self.next_event() else {
+                        open[kind] = false;
+                        continue;
+                    };
+                    if let Event::Log(line) = event {
+                        lines.push(line);
+                        continue;
+                    }
+                    if let Err(e) = dispatch(vm, &sock, event) {
+                        lines.push(format!("ws callback: {e}"));
+                    }
                 }
-            } else if requests {
-                let Some((cb, (result, notes))) = self.next() else {
-                    requests = false;
-                    continue;
-                };
-                self.sockets_next.set(true);
-                ran = true;
-                lines.extend(notes);
-                if let Err(e) = deliver(vm, cb, result) {
-                    lines.push(format!("http callback: {e}"));
+                _refusals => {
+                    let next = (refusals > 0)
+                        .then(|| self.refused.borrow_mut().pop_front())
+                        .flatten();
+                    let Some((cb, why)) = next else {
+                        open[kind] = false;
+                        continue;
+                    };
+                    refusals -= 1;
+                    if let Err(e) = deliver(vm, cb, Err(why)) {
+                        lines.push(format!("http callback: {e}"));
+                    }
                 }
-            } else {
-                if refusals == 0 {
-                    return (lines, false, ran);
-                }
-                refusals -= 1;
-                let Some((cb, why)) = self.refused.borrow_mut().pop_front() else {
-                    return (lines, false, ran);
-                };
-                ran = true;
-                if let Err(e) = deliver(vm, cb, Err(why)) {
-                    lines.push(format!("http callback: {e}"));
-                }
-                // An answer may have come meanwhile: it goes first.
-                (requests, sockets) = (true, true);
             }
+            ran = true;
+            self.kind_next.set((kind + 1) % KINDS);
         }
     }
 
@@ -823,7 +836,7 @@ impl Engine {
             refused,
             socks,
             turn: Cell::new(0),
-            sockets_next: Cell::new(false),
+            kind_next: Cell::new(ANSWERS),
             budget,
             line: waiting,
         })

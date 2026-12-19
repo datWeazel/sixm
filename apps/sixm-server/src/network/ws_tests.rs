@@ -790,7 +790,7 @@ fn requests_and_sockets_take_turns_in_a_busy_resource() {
     let vm = vm("r");
     let session = engine(allow(p.port)).bind(&vm).unwrap();
     // Eight refusals that ask again from their callback: there is always a
-    // request's callback ready.
+    // refusal's callback ready.
     vm.load(
         "s",
         &format!(

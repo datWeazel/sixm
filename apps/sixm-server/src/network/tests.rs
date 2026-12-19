@@ -1392,7 +1392,7 @@ fn an_answer_that_waits_for_its_callback_is_not_an_open_request() {
 }
 
 #[test]
-fn refusals_never_go_before_an_answer_that_is_ready() {
+fn a_hundred_refusals_hold_back_an_answer_that_is_ready_by_one_at_most() {
     let (s, settings) = asking(1);
     let vm = vm("r");
     let engine = engine(settings);
@@ -1416,8 +1416,46 @@ fn refusals_never_go_before_an_answer_that_is_ready() {
     session.pump_until(&vm, Instant::now() + Duration::from_millis(500));
     let got = statuses(&vm);
     assert_eq!(got.len(), 101, "{got:?}");
-    assert_eq!(got[0], 200, "the answer first: {got:?}");
-    assert!(got[1..].iter().all(|s| *s == 0), "{got:?}");
+    assert!(got[..2].contains(&200), "the answer in its turn: {got:?}");
+    assert_eq!(got.iter().filter(|s| **s == 0).count(), 100, "{got:?}");
+}
+
+#[test]
+fn answers_messages_and_refusals_take_turns_when_all_have_work() {
+    let (s, mut settings) = asking(8);
+    let p = super::ws_tests::peer(None);
+    settings.allow.push(format!("127.0.0.1:{}", p.port));
+    let vm = vm("r");
+    let engine = engine(settings);
+    let ready = ready(&engine);
+    let session = engine.bind(&vm).unwrap();
+    // A socket with 200 messages, eight answers, and one refusal asked
+    // last. 1 is the socket's open or a message, 200 an answer, 0 the
+    // refusal.
+    vm.load(
+        "s",
+        &format!(
+            "{STATUS}
+            ws.connect('ws://127.0.0.1:{}/many', {{ open = function() note(1) end, message = function() note(1) end }})
+            local at = 'http://127.0.0.1:{}/'
+            for i = 1, 8 do http.request(at, note) end
+            http.request({{ url = at, method = 'CONNECT' }}, note)",
+            p.port, s.port
+        ),
+    )
+    .unwrap();
+    ready(9);
+    std::thread::sleep(Duration::from_millis(300));
+    // One turn with all three ready: each kind comes within the first
+    // three, so none waits for the others to run dry.
+    session.pump_until(&vm, Instant::now() + Duration::from_millis(500));
+    let got = statuses(&vm);
+    for kind in [0, 1, 200] {
+        let at = got.iter().position(|s| *s == kind);
+        assert!(at.is_some_and(|i| i < 3), "{kind} at {at:?}: {got:?}");
+    }
+    assert_eq!(got.iter().filter(|s| **s == 200).count(), 8, "{got:?}");
+    assert_eq!(got.iter().filter(|s| **s == 0).count(), 1, "{got:?}");
 }
 
 #[test]
