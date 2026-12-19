@@ -33,7 +33,7 @@ fn player_queue_budget_is_bounded_and_released() {
 fn one_players_full_queue_still_serves_another() {
     let (player_queue, warnings) = PlayerQueueBudget::new();
     let (tx, rx) = mpsc::channel();
-    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default() };
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default(), admitted: Default::default() };
     let name = "chat:message";
     let args = vec![json!("hello")];
     let charge = event_queue_bytes(name, &args);
@@ -53,6 +53,37 @@ fn one_players_full_queue_still_serves_another() {
     drop(rx);
     scripts.session_command(2, 3, "closed".into());
     assert_eq!(scripts.player_queue.charges().total, 0);
+}
+
+/// A join turned away at the scripts' queue was never seen there: its end
+/// is not told. One that got in is told once.
+#[test]
+fn only_joins_the_thread_took_have_their_end_told() {
+    let (player_queue, _) = PlayerQueueBudget::new();
+    let (tx, rx) = mpsc::channel();
+    let scripts = ToThread { tx, player_queue, pending_wanted: Mutex::default(), connecting: Default::default(), admitted: Default::default() };
+    let who = |attempt| larp_net::server::Joining { attempt, name: "p".into(), key: None, fluxer: None };
+    let mut answers = Vec::new();
+    for n in 1..=connecting::MOST_QUEUED as u32 + 1 {
+        let (verdict, answer) = tokio::sync::oneshot::channel();
+        scripts.connecting(who(n), verdict);
+        answers.push(answer);
+    }
+    let busy = answers.pop().unwrap().try_recv();
+    assert_eq!(busy, Ok(Err(connecting::BUSY.into())), "the queue is full");
+    let queued: Vec<_> = rx.try_iter().collect();
+    assert_eq!(queued.len(), connecting::MOST_QUEUED);
+    scripts.connect_ended(connecting::MOST_QUEUED as u32 + 1);
+    assert!(rx.try_recv().is_err(), "never taken: no end told");
+    scripts.connect_ended(1);
+    assert!(matches!(rx.try_recv(), Ok(In::ConnectEnded(1))));
+    scripts.connect_ended(1);
+    assert!(rx.try_recv().is_err(), "told once");
+    let p = larp_net::PlayerInfo { id: 5, name: "p".into(), key: "k5".into(), fluxer: None };
+    scripts.joined_after(&p, Some(2));
+    assert!(matches!(rx.try_recv(), Ok(In::Joined(_, Some(2)))));
+    scripts.joined_after(&p, Some(999));
+    assert!(matches!(rx.try_recv(), Ok(In::Joined(_, None))), "a join the thread never had has no number");
 }
 
 #[test]
@@ -183,7 +214,7 @@ fn the_chat_resource_routes_lines() {
     let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let l = log.clone();
     let resources = Resources::start(&server, shipped(), Admins::default(), move |line| l.lock().unwrap().push(line));
-    assert!(resources.console("resources").contains("chat 1.6: running, sent to players"), "{}", resources.console("resources"));
+    assert!(resources.console("resources").contains("chat 1.7: running, sent to players"), "{}", resources.console("resources"));
     let addr = server.addr.to_string();
 
     let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
@@ -1294,7 +1325,7 @@ fn a_fivem_folder_becomes_a_bundle_without_its_server_code() {
     assert!(b.files.contains_key("locale.json") && b.files.contains_key("ui/img/a.png"));
     assert!(!b.files.contains_key("server.lua"), "{:?}", b.files.keys());
     let notes = fx.notes.join("\n");
-    for n in ["@other/lib.lua", "client/*.lua", "other: exports"] {
+    for n in ["@other/lib.lua", "client/*.lua", "depends on other"] {
         assert!(notes.contains(n), "{n} in {notes}");
     }
     let (page, assets) = sixm_script::nui::unpack(&b.files, &b.scripts).unwrap().unwrap();
@@ -2921,6 +2952,85 @@ fn resources_call_each_other_while_they_run() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn start_order_respects_dependencies_ties_and_cycles() {
+    let entries = vec![
+        ("app_jobs".into(), true, vec!["z_core".into(), "oxmysql".into()]),
+        ("late_off".into(), false, vec![]),
+        ("mid_ui".into(), true, vec!["z_core".into(), "late_off".into()]),
+        ("z_core".into(), true, vec![]),
+    ];
+    let (order, warnings) = start_order(&entries);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(order, ["z_core", "app_jobs", "mid_ui"]);
+
+    let cyclic = vec![
+        ("a".into(), true, vec!["b".into()]),
+        ("b".into(), true, vec!["a".into()]),
+        ("c".into(), true, vec![]),
+    ];
+    let (order, warnings) = start_order(&cyclic);
+    assert_eq!(order, ["c", "a", "b"]);
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].contains("a, b"), "{warnings:?}");
+}
+
+#[test]
+fn autostart_runs_dependencies_before_dependents() {
+    struct OwnedTempDir(PathBuf);
+    impl Drop for OwnedTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static NEXT_TEMP_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT_TEMP_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root_path = std::env::temp_dir().join(format!(
+        "sixm-deps-order-{}-{nanos}-{unique}",
+        std::process::id()
+    ));
+    std::fs::create_dir(&root_path).unwrap();
+    let root = OwnedTempDir(root_path);
+    let write = |name: &str, manifest: &str, file: &str, body: &str| {
+        let dir = root.0.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("fxmanifest.lua"), manifest).unwrap();
+        std::fs::write(dir.join(file), body).unwrap();
+    };
+    write(
+        "app_jobs",
+        "fx_version 'cerulean'\ngame 'gta5'\ndependencies { 'z_core', 'oxmysql' }\nserver_script 's.lua'\n",
+        "s.lua",
+        "local v = exports.z_core:version()\nRegisterCommand('dep_ver', function() print('DEP:' .. v) end)",
+    );
+    write(
+        "z_core",
+        "fx_version 'cerulean'\ngame 'gta5'\nserver_script 's.lua'\n",
+        "s.lua",
+        "exports('version', function() return 'core-9' end)",
+    );
+
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 4, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let r = Resources::start(&server, root.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    until("both start", || {
+        lines.lock().unwrap().iter().any(|l| l.starts_with("app_jobs ") && l.contains("started"))
+    });
+    lines.lock().unwrap().clear();
+    r.console("dep_ver");
+    let out = lines.lock().unwrap().join("\n");
+    assert!(out.contains("DEP:core-9"), "{out}");
+
+    drop((r, server));
+}
+
 /// What `c` is sent until `done` says it has all it needs (or 10 s), in order: script events as
 /// (name, first argument), notices as ("notice", text). A batch is kept whole.
 fn collect(c: &Client, done: impl Fn(&[(String, serde_json::Value)]) -> bool) -> Vec<(String, serde_json::Value)> {
@@ -3510,6 +3620,107 @@ fn player_data_in(events: &[Event]) -> (Vec<(u64, String, Json)>, Vec<u64>) {
     (sets, gone)
 }
 
+/// Player 0's data is the server's own: every game gets it, a game that
+/// joins later too, and it can't be made private.
+#[test]
+fn the_servers_own_data_reaches_every_game() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-gdata-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let root = own.0.clone();
+    let dir = root.join("world");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("resource.toml"), "server_scripts = [\"server.luau\"]\n").unwrap();
+    std::fs::write(dir.join("server.luau"), r#"
+        print("set", player_data.set(0, "weather", "rain"))
+        print("private", pcall(player_data.private, 0, "weather"))
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, root.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let a = Client::connect(&addr, "alice", Identity::generate().unwrap()).unwrap();
+    assert_eq!(player_data_in(&wait(&a, 400)).0, [(0, "weather".into(), json!("rain"))]);
+    let b = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+    assert_eq!(player_data_in(&wait(&b, 400)).0, [(0, "weather".into(), json!("rain"))], "a later game gets it too");
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("set true") && said.contains("private false"), "{said}");
+    drop((a, b, own));
+}
+
+/// A line said in the chat reaches FiveM's server scripts as `chatMessage`
+/// (source, author, text), cleaned as the chat shows it; /me does not.
+#[test]
+fn fivem_server_scripts_hear_the_chat() {
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-fxchat-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let chat = own.0.join("chat");
+    std::fs::create_dir(&chat).unwrap();
+    for f in ["resource.toml", "server.luau", "client.luau"] {
+        std::fs::copy(shipped().join("chat").join(f), chat.join(f)).unwrap();
+    }
+    let toml = std::fs::read_to_string(chat.join("resource.toml")).unwrap();
+    let toml: String = toml.lines().filter(|l| !l.starts_with("ui_page") && !l.starts_with("files")).collect::<Vec<_>>().join("\n");
+    std::fs::write(chat.join("resource.toml"), toml).unwrap();
+    let fx = own.0.join("fxchat");
+    std::fs::create_dir(&fx).unwrap();
+    std::fs::write(fx.join("fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(fx.join("server.lua"), r#"
+        AddEventHandler('chatMessage', function(src, author, text)
+            print(('heard %s %s [%s] %s'):format(tostring(src == source), author, text, type(src)))
+        end)
+    "#).unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let _r = Resources::start(&server, own.0.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let a = Client::connect(&server.addr.to_string(), "alice", Identity::generate().unwrap()).unwrap();
+    wait(&a, 400);
+    a.emit("chat:message", vec![json!("  hello\u{7} all  ")]);
+    a.command("me waves");
+    let until = Instant::now() + Duration::from_secs(5);
+    let said = loop {
+        let all = lines.lock().unwrap().join("\n");
+        if all.contains("heard") || Instant::now() > until {
+            break all;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let said = said + &lines.lock().unwrap().join("\n");
+    assert!(said.contains("heard true alice [hello all] number"), "{said}");
+    assert!(!said.contains("waves]"), "/me is not chatMessage: {said}");
+    drop((a, own));
+}
+
 #[test]
 fn a_private_player_data_key_reaches_only_its_owner() {
     let root = std::env::temp_dir().join(format!("sixm-pdata-{}", std::process::id()));
@@ -3615,4 +3826,128 @@ fn a_round_starts_after_the_resource_served_last() {
     // The last one served has stopped since: the round goes on after its name.
     assert_eq!(names(Some("bb")), ["c", "a", "b"]);
     assert_eq!(round(&BTreeMap::<String, ()>::new(), Some("a")).count(), 0);
+}
+
+/// Resources decide who comes in: a native one with `player_connecting`
+/// (refusing, or holding until `connecting.done`), and a FiveM one with
+/// `playerConnecting` (CancelEvent and deferrals), together on one server.
+#[test]
+fn resources_decide_who_comes_in() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let options = ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+    let server = rt.block_on(start(options, |_| {})).unwrap();
+    /// A folder this test made, new, and so may remove.
+    struct Own(std::path::PathBuf);
+    impl Drop for Own {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let own = {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("sixm-connecting-{}-{nanos}", std::process::id()));
+        // `create_dir` fails on a folder that is there: that one isn't ours.
+        std::fs::create_dir(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        Own(path)
+    };
+    let dir = own.0.clone();
+    for d in ["gate", "fxgate"] {
+        std::fs::create_dir_all(dir.join(d)).unwrap();
+    }
+    std::fs::write(dir.join("gate/resource.toml"), r#"server_scripts = ["server.luau"]"#).unwrap();
+    std::fs::write(
+        dir.join("gate/server.luau"),
+        r#"on("player_connecting", function(p)
+            if p.name == "mallory" then return false, "not on the list" end
+            if p.name == "bob" then
+                connecting.hold(p)
+                set_timeout(300, function() connecting.done(p) end)
+            end
+        end)"#,
+    )
+    .unwrap();
+    std::fs::write(dir.join("fxgate/fxmanifest.lua"), "fx_version 'cerulean'\ngame 'gta5'\nserver_script 'server.lua'").unwrap();
+    std::fs::write(
+        dir.join("fxgate/server.lua"),
+        r#"local seen = {}
+        AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
+            local src = source
+            seen[name] = src
+            print('connecting ' .. name .. ' ' .. #GetPlayerIdentifiers(src) .. ' ' .. tostring(GetPlayerName(src)) .. ' ' .. tostring(src > 65535))
+            if name == 'eve' then setKickReason('eve is banned'); CancelEvent(); return end
+            if name == 'carol' then
+                deferrals.defer()
+                Wait(200)
+                deferrals.done('carol must wait for tomorrow')
+            elseif name == 'dave' or name == 'frank' or name == 'gina' then
+                deferrals.defer()
+                Wait(if name == 'dave' then 200 else 50)
+                deferrals.done()
+            end
+        end)
+        -- A second handler: its deferral is its own, and the join waits for it.
+        AddEventHandler('playerConnecting', function(name, _, deferrals)
+            if name ~= 'frank' and name ~= 'gina' then return end
+            deferrals.defer()
+            Wait(400)
+            if name == 'frank' then deferrals.done('frank failed the second check') else deferrals.done() end
+        end)
+        AddEventHandler('playerJoining', function(old)
+            local name = GetPlayerName(source)
+            print('joining ' .. name .. ' was ' .. tostring(tonumber(old) > 65535) .. ' same ' .. tostring(tonumber(old) == seen[name]))
+        end)"#,
+    )
+    .unwrap();
+    let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let l = lines.clone();
+    let host = Resources::start(&server, dir.clone(), Admins::default(), move |line| l.lock().unwrap().push(line));
+    let addr = server.addr.to_string();
+    let join = |name: &str| Client::connect(&addr, name, Identity::generate().unwrap()).unwrap();
+    let outcome = |c: &Client| {
+        let until = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < until {
+            for e in c.events() {
+                if let Event::Refused(why) = e {
+                    return Err(why);
+                }
+            }
+            if c.view().id.is_some() {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err("no answer".into())
+    };
+    let alice = join("alice");
+    assert_eq!(outcome(&alice), Ok(()));
+    let mallory = join("mallory");
+    assert_eq!(outcome(&mallory), Err("not on the list".into()));
+    let bob = join("bob");
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(bob.view().id.is_none(), "bob is held");
+    assert_eq!(outcome(&bob), Ok(()));
+    let eve = join("eve");
+    assert_eq!(outcome(&eve), Err("eve is banned".into()));
+    let carol = join("carol");
+    assert_eq!(outcome(&carol), Err("carol must wait for tomorrow".into()));
+    let dave = join("dave");
+    assert_eq!(outcome(&dave), Ok(()));
+    // One handler done doesn't end another's check.
+    let frank = join("frank");
+    assert_eq!(outcome(&frank), Err("frank failed the second check".into()));
+    let gina = join("gina");
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(gina.view().id.is_none(), "gina waits for the second handler");
+    assert_eq!(outcome(&gina), Ok(()));
+    assert_eq!(server.players().len(), 4);
+    std::thread::sleep(Duration::from_millis(200));
+    let said = lines.lock().unwrap().join("\n");
+    assert!(said.contains("connecting alice 1 alice true"), "{said}");
+    // Their `oldID` is the very `source` they had while joining, held or not.
+    for name in ["alice", "dave", "gina"] {
+        assert!(said.contains(&format!("joining {name} was true same true")), "{said}");
+    }
+    assert!(said.contains("[gate] refused \"mallory\" joining"), "{said}");
+    drop((alice, mallory, bob, eve, carol, dave, frank, gina));
+    drop((host, own));
 }

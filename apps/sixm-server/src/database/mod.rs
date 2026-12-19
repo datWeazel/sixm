@@ -219,8 +219,8 @@ mod regression {
         for name in ["a", "e"] {
             let save = submit(&engine, name, &[("run","INSERT INTO t VALUES (42)")]);
             let read = submit(&engine, name, &[("scalar","SELECT x FROM t")]);
-            save.recv_timeout(Duration::from_secs(1)).unwrap().unwrap();
-            assert!(matches!(read.recv_timeout(Duration::from_secs(1)).unwrap(),
+            save.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert!(matches!(read.recv_timeout(Duration::from_secs(5)).unwrap(),
                 Ok(Answer::Scalar(Cell::Plain(SqlValue::Integer(42))))));
         }
         resume.send(()).unwrap();

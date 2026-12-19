@@ -17,6 +17,11 @@ const MAX_STOCK: u32 = 16 * 1024 * 1024;
 #[serde(deny_unknown_fields)]
 struct Model {
     version: u8,
+    /// Set by the server for a named model only: its own key and its template's.
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    like: Option<String>,
     parts: Vec<Part>,
 }
 
@@ -81,6 +86,9 @@ fn validate(text: &str) -> Result<usize, String> {
     if model.version != 1 {
         return Err("expected model version 1".into());
     }
+    if model.key.is_some() != model.like.is_some() {
+        return Err("a key without its template".into());
+    }
     if !(1..=MAX_PARTS).contains(&model.parts.len()) {
         return Err(format!("expected 1..={MAX_PARTS} parts"));
     }
@@ -137,6 +145,7 @@ impl Named {
         Ok(Some(n))
     }
     /// The box of its finest part.
+    #[cfg(test)]
     fn shape(&self) -> ([f32; 3], [f32; 3]) {
         let p = self.parts.iter().min_by_key(|p| p.lod).expect("1..4 parts");
         let mut b = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -213,6 +222,10 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
                 named.push((p.clone(), n));
             }
             None => {
+                let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{p}: {e}"))?;
+                if v.get("key").is_some() || v.get("like").is_some() {
+                    return Err(format!("{p}: a model's own key is the server's to give: give the model a name"));
+                }
                 validate(&text).map_err(|e| format!("{p}: {e}"))?;
                 files.insert(p.clone(), text);
             }
@@ -220,19 +233,48 @@ pub(super) fn load(resource: &str, dir: &Path, m: &Manifest) -> Result<(BTreeMap
     }
     let mut names = BTreeMap::new();
     if !named.is_empty() {
-        let shapes: Vec<_> = named.iter().map(|(_, n)| (n.name.clone(), n.shape())).collect();
-        let donors = super::names::assign(resource, &shapes)?;
-        for ((p, n), d) in named.iter().zip(donors) {
-            let text = n.for_donor(d);
+        let like = template()?;
+        for (p, n) in &named {
+            let key = own_key(resource, &n.name, &n.for_donor(like));
+            let text = keyed(&n.for_donor(like), key, like.key());
             validate(&text).map_err(|e| format!("{p}: {e}"))?;
             if text.len() > MAX_BYTES {
                 return Err(format!("{p}: models exceed 16 MiB per resource"));
             }
             files.insert(p.clone(), text);
-            names.insert(n.name.clone(), u64::from_str_radix(d.key.trim_start_matches("0x"), 16).unwrap_or(0));
+            names.insert(n.name.clone(), key);
         }
     }
     Ok((files, names))
+}
+
+/// What every named model is shaped like in a game until its own shape goes in: a one-part prop
+/// whose drawable is found and grown live. Its key's model info and file are copied; the prop
+/// itself is never touched.
+const TEMPLATE: u64 = 0x441b_6c55_5b26_8ee6;
+
+fn template() -> Result<&'static super::names::Donor, String> {
+    super::names::table().iter().find(|d| d.key() == TEMPLATE).ok_or_else(|| "the model template is missing from the donor table".to_owned())
+}
+
+/// The top 16 bits of every own key: none of the game's keys seen has them, and a game that has
+/// one anyway refuses the model rather than take it over.
+const OWN: u64 = 0x5A5A << 48;
+
+/// A named model's own key: from the resource, the name and the model itself, so the same model
+/// has the same key in every game and on every start, and a changed one a new key (a game keeps a
+/// key's shape until it exits).
+fn own_key(resource: &str, name: &str, text: &str) -> u64 {
+    let hex = larp_net::update::sha256_hex(format!("{resource}\0{name}\0{text}").as_bytes());
+    OWN | u64::from_str_radix(&hex[..12], 16).unwrap_or(1).max(1)
+}
+
+/// The model file with its own key and its template.
+fn keyed(text: &str, key: u64, like: u64) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(text).expect("for_donor writes JSON");
+    v["key"] = format!("{key:#018x}").into();
+    v["like"] = format!("{like:#018x}").into();
+    v.to_string()
 }
 
 #[cfg(test)]
@@ -347,6 +389,31 @@ mod tests {
     }
 
     #[test]
+    fn small_keyed_bundle_strips_only_keyed_content_for_an_unkeyed_client() {
+        let (owned, stock, map, empty) = ("models/owned.model.json", "models/stock.model.json", "maps/a.map.json", "maps/b.map.json");
+        let key = "0x5a5a000000000001";
+        let files = BTreeMap::from([
+            (owned.into(), format!(r#"{{"key":"{key}","like":"0x0000000000000002"}}"#)),
+            (stock.into(), "{}".into()),
+            ("client.luau".into(), "".into()),
+            (map.into(), format!(r#"{{"version":1,"objects":[{{"model":"{key}"}},{{"model":"0x0000000000000002"}}]}}"#)),
+            (empty.into(), format!(r#"{{"version":1,"hide":[{{"model":"{key}"}}]}}"#)),
+        ]);
+        let m = Manifest { models: vec![owned.into(), stock.into()], maps: vec![map.into(), empty.into()], ..Default::default() };
+        let full = larp_net::proto::Bundle::new("demo", vec!["client.luau".into()], files);
+        assert!(super::super::legacy_bundle(&full, &m, true).is_none());
+        let fallback = super::super::keyless_bundle(&full, &m).unwrap();
+        let (maps, models) = sixm_script::content::declared(&fallback.files).unwrap();
+        assert_eq!(maps.len(), 1);
+        assert_eq!(models.len(), 1);
+        assert!(!fallback.files.contains_key(owned) && !fallback.files.contains_key(empty));
+        assert!(fallback.files.contains_key(stock) && fallback.files.contains_key("client.luau"));
+        let map: serde_json::Value = serde_json::from_str(&fallback.files[map]).unwrap();
+        assert_eq!(map["objects"].as_array().unwrap().len(), 1);
+        assert_eq!(map["objects"][0]["model"], "0x0000000000000002");
+    }
+
+    #[test]
     fn a_named_model_is_its_donors_model() {
         let text = r#"{"version":1,"name":"my_bench","parts":[
             {"corners":[[0,0,0,0,0,1],[1.5,0,0,0,0,1],[0,1.5,3,0,0,1]],"faces":[[0,1,2]]}]}"#;
@@ -363,6 +430,20 @@ mod tests {
         assert_eq!(v["parts"][0]["points"][0], 2400);
         // Ordinary files are not named; bad names and twice-listed lods are refused.
         assert!(Named::read(&data()).unwrap().is_none());
+        // On the server, a named model is the template's file under a key of its own: the same
+        // key for the same model, another for another resource or a changed model.
+        let like = template().unwrap();
+        let k = own_key("r1", "my_bench", &out);
+        assert_eq!((k >> 48, k), (0x5A5A, own_key("r1", "my_bench", &out)));
+        assert_ne!(k, own_key("r2", "my_bench", &out));
+        assert_ne!(k, own_key("r1", "my_bench", &out.replace("1.5", "1.25")));
+        let keyed = keyed(&n.for_donor(like), k, like.key());
+        assert_eq!(validate(&keyed), Ok(1));
+        let v: serde_json::Value = serde_json::from_str(&keyed).unwrap();
+        assert_eq!((v["key"].as_str(), v["like"].as_str()), (Some(format!("{k:#018x}").as_str()), Some("0x441b6c555b268ee6")));
+        let mut half = v.clone();
+        half.as_object_mut().unwrap().remove("like");
+        assert!(validate(&half.to_string()).is_err(), "a key without its template");
         assert!(Named::read(&text.replace("my_bench", "My Bench")).is_err());
         assert!(Named::read(&text.replace("{\"corners\"", "{\"lod\":0,\"corners\"").replace("]]}]}", "]]},{\"corners\":[[0,0,0,0,0,1],[1,0,0,0,0,1],[0,1,0,0,0,1]],\"faces\":[[0,1,2]]}]}")).is_err());
     }

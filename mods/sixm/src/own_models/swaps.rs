@@ -359,6 +359,11 @@ struct Half {
     stock: Stock,
     after: std::sync::OnceLock<Vec<u8>>,
     offered: AtomicUsize,
+    /// Loads of this block seen, taken or not.
+    seen: AtomicUsize,
+    /// A model of a key of its own ([`super::keys`]): its blocks are those placed into this shape
+    /// slot (kind, slot), never the template's own, which look the same.
+    slot: Option<(u64, SlotRoute)>,
 }
 /// A part grown whole (`grow`), per pair: its clusters, then each half as first made.
 #[derive(Default)]
@@ -399,24 +404,38 @@ pub(super) struct Lazy {
     unmatched: AtomicUsize,
     /// Pairs whose faces didn't fit the stock layout: stock from then on.
     failed: Vec<std::sync::atomic::AtomicBool>,
+    /// Per pair, why its corners last didn't go in grown ([`WHY`]), for the status.
+    why: Vec<std::sync::atomic::AtomicU8>,
     off: std::sync::atomic::AtomicBool,
 }
+/// Why a corner half didn't grow, by code: what `models` status shows per pair.
+const WHY: [&str; 8] = ["", "no plan", "unknown layout", "no table beside the block", "plan padding", "planes", "triangles", "in place too"];
+/// An unbound keyed route never matches stock buffers. Bind it once, before
+/// publishing the new engine key.
+pub(super) type SlotRoute = std::sync::Arc<std::sync::OnceLock<(u8, u32)>>;
+
 impl Lazy {
     pub(super) fn add(&mut self, p: &Part, s: Stock) -> R<()> {
-        self.add_planned(p, s, grow::plan(p))
+        self.add_planned(p, s, grow::plan(p), None)
     }
     /// As [`Lazy::add`], with the part's plan made beforehand (off the game's thread).
-    pub(super) fn add_planned(&mut self, p: &Part, s: Stock, plan: R<grow::Plan>) -> R<()> {
+    /// `slot`: the shape slot of a model of its own key, whose blocks alone are ours.
+    pub(super) fn check_plan(p: &Part, s: Stock, plan: &R<grow::Plan>) -> R<()> {
         if p.target != s.target {
             return Err("target changed");
         }
         // A part over what a grown part can hold is over any stock part too: said, not kept.
         if let Err(e @ ("too many clusters for one part (at most 2048)" | "part too big: at most about 65,000 corners and triangles")) = plan {
-            return Err(e);
+            return Err(*e);
         }
+        Ok(())
+    }
+    pub(super) fn add_planned(&mut self, p: &Part, s: Stock, plan: R<grow::Plan>, slot: Option<(u64, SlotRoute)>) -> R<()> {
+        Self::check_plan(p, s, &plan)?;
         let pair = self.corners.len();
         self.corners.push(AtomicUsize::new(0));
         self.failed.push(false.into());
+        self.why.push(0.into());
         self.armed.add();
         self.armed_big.add();
         self.big.push(Big { plan: plan.ok(), ..Big::default() });
@@ -429,6 +448,8 @@ impl Lazy {
                 stock: s,
                 after: std::sync::OnceLock::new(),
                 offered: AtomicUsize::new(0),
+                seen: AtomicUsize::new(0),
+                slot: slot.clone(),
             });
         }
         Ok(())
@@ -447,11 +468,15 @@ impl Lazy {
                     let [k, tr, n] = self.big[i].corners.get().and_then(Option::as_ref).map_or([0; 3], |(_, p, _)| p.counts());
                     format!(" grown {n} corners {tr} triangles {k} clusters ({} bytes)", t.len())
                 });
+                let why = WHY.get(self.why[i].load(Relaxed) as usize).copied().unwrap_or_default();
                 format!(
-                    "pair {i} offered points={} triangles={}{}{}",
+                    "pair {i} seen {}/{} offered points={} triangles={}{}{}{}",
+                    h[0].seen.load(Relaxed),
+                    h[1].seen.load(Relaxed),
                     h[0].offered.load(Relaxed),
                     h[1].offered.load(Relaxed),
                     grown.unwrap_or_default(),
+                    if why.is_empty() { String::new() } else { format!(" (not grown: {why})") },
                     if self.failed[i].load(Relaxed) { " (faces don't fit the stock part: left stock)" } else { "" }
                 )
             })
@@ -465,9 +490,17 @@ impl Lazy {
     }
     /// The shapes of the corner halves grown so far: what the game's boxes must hold.
     pub(super) fn shapes(&self) -> Vec<super::bounds::Shape> {
+        self.shapes_for(None)
+    }
+    pub(super) fn shapes_for(&self, key: Option<u64>) -> Vec<super::bounds::Shape> {
         self.big
             .iter()
             .enumerate()
+            .filter(|(i, _)| key.is_none_or(|key| {
+                let half = &self.halves[i * 2];
+                half.slot.as_ref().is_some_and(|(owner, route)| *owner == key && route.get().is_some())
+                    && !self.failed[*i].load(Relaxed)
+            }))
             .filter_map(|(i, b)| Some((i, b, b.corners.get().and_then(Option::as_ref)?)))
             .filter_map(|(_, b, (g, _, _))| {
                 let mut s = super::bounds::Shape::of(g.bytes())?;
@@ -483,18 +516,27 @@ impl Lazy {
             return None;
         }
         let big = &self.big[h.pair];
-        let plan = big.plan.as_ref()?;
-        let (n0, _) = layout(b).ok()?;
-        at.corners(n0 as u32)?;
-        big.corners
+        let why = |code: u8| self.why[h.pair].store(code, Relaxed);
+        let Some(plan) = big.plan.as_ref() else { why(1); return None };
+        let Ok((n0, _)) = layout(b) else { why(2); return None };
+        if at.corners(n0 as u32).is_none() {
+            why(3);
+            return None;
+        }
+        let got = big
+            .corners
             .get_or_init(|| {
-                let padded = plan.padded(n0).ok()?;
-                let block = grow::corners(&padded, &h.part, b, h.stock).ok()?;
-                let triangles = grow::triangles(&padded, &h.part).ok()?;
+                let Ok(padded) = plan.padded(n0) else { why(4); return None };
+                let Ok(block) = grow::corners(&padded, &h.part, b, h.stock) else { why(5); return None };
+                let Ok(triangles) = grow::triangles(&padded, &h.part) else { why(6); return None };
                 Some((Grown::new(block, GrownHalf::Corners { stock: n0 as u32 }), padded, triangles))
             })
             .as_ref()
-            .map(|(g, _, _)| g)
+            .map(|(g, _, _)| g);
+        if got.is_some() {
+            why(0);
+        }
+        got
     }
     /// The triangle half grown over grown corners, if the part's table has the stock counts.
     fn grown_triangles(&self, h: &Half, b: &[u8], at: &dyn Site) -> Option<&Grown> {
@@ -541,6 +583,11 @@ impl Lazy {
         Some(out)
     }
 }
+fn prefer_slot<T: Copy>(mut matches: impl Iterator<Item = T> + Clone, slot: Option<(u8, u32)>, slot_of: impl Fn(T) -> Option<(u8, u32)>) -> Option<T> {
+    slot.and_then(|s| matches.clone().find(|&h| slot_of(h) == Some(s)))
+        .or_else(|| matches.find(|&h| slot_of(h).is_none()))
+}
+
 impl Find for Lazy {
     fn wants(&self, len: usize) -> bool {
         self.halves.iter().any(|h| h.key.len as usize == len)
@@ -550,9 +597,14 @@ impl Find for Lazy {
             return Found::No;
         }
         let sha = super::watch::digest(b);
-        let Some(h) = self.halves.iter().find(|h| h.key.len as usize == b.len() && h.key.sha256 == sha) else {
+        // A slot's own model wins; else a stock part changed wherever it loads. The template of
+        // keyed models stays stock outside their slots.
+        let matches = self.halves.iter().filter(|h| h.key.len as usize == b.len() && h.key.sha256 == sha
+            && h.slot.as_ref().is_none_or(|(_, route)| route.get().is_some()));
+        let Some(h) = prefer_slot(matches, super::slots::loading(), |h| h.slot.as_ref().and_then(|(_, route)| route.get().copied())) else {
             return Found::No;
         };
+        h.seen.fetch_add(1, Relaxed);
         // Grown: nothing is written over the stock block, the title copies ours.
         if h.corners {
             if let Some(g) = self.grown_corners(h, b, at) {
@@ -605,7 +657,12 @@ impl Find for Lazy {
             None => {
                 // Collapsed faces of a failed pair are kept here too, but only this load gets
                 // them: the check above sends every later one back stock.
-                let Some(fitted) = self.fit(h, b) else { return Found::No };
+                let Some(fitted) = self.fit(h, b) else {
+                    if h.corners && self.why[h.pair].load(Relaxed) == 0 {
+                        self.why[h.pair].store(7, Relaxed);
+                    }
+                    return Found::No;
+                };
                 h.after.get_or_init(|| fitted)
             }
         };
@@ -741,6 +798,14 @@ mod tests {
         assert!(w(s.find(&t, true, &Nowhere)).is_some());
         s.disable();
         assert!(w(s.find(&t, true, &Nowhere)).is_none());
+    }
+
+    #[test]
+    fn exact_slot_wins_even_if_stock_was_first() {
+        let halves = [None, Some((2, 6)), Some((1, 6))];
+        assert_eq!(prefer_slot(halves.iter(), Some((1, 6)), |&s| s), Some(&Some((1, 6))));
+        assert_eq!(prefer_slot(halves.iter(), Some((2, 7)), |&s| s), Some(&None));
+        assert_eq!(prefer_slot(halves[1..].iter(), None, |&s| s), None);
     }
 
     #[test]

@@ -135,6 +135,8 @@ fn a_manifest_is_read_in_order() {
     assert_eq!(m.scripts("server"), ["config.lua", "s.lua"]);
     assert_eq!(m.info("server").exports, ["Lock"]);
     assert_eq!(m.info("client").exports, ["One", "Two"]);
+    let deps = Manifest::read("dependencies { 'core', 'oxmysql' }\ndependency 'extra'").unwrap();
+    assert_eq!(deps.list("dependency"), ["core", "oxmysql", "extra"]);
     assert!(Manifest::read("while true do end").unwrap_err().contains("took longer"));
     assert!(Manifest::read("this is not lua").is_err());
 }
@@ -296,6 +298,59 @@ fn a_players_state_bag_is_their_player_data() {
             ("player_data.set".into(), vec![json!(3), json!("cash"), json!([1, 2])]),
         ]
     );
+}
+
+/// `GlobalState` is the server's own data, player 0's: the server's scripts
+/// set it for every game, games read it and hear its changes as bag "global".
+#[test]
+fn global_state_is_the_servers_own_data() {
+    let (server, said) = data_vm(true);
+    server
+        .load_fivem(
+            "s.lua",
+            r#"
+            heard = {}
+            AddStateBagChangeHandler("weather", "global", function(bag, key, value, _, replicated)
+                heard[#heard + 1] = { bag, key, value, replicated }
+            end)
+            GlobalState.weather = "rain"
+            GlobalState:set("open", { shops = 3 }, true)
+            -- Player 0 is no player: its bag is not the global one.
+            Player(0).state.weather = "snow"
+            Player("0").state:set("open", false, true)
+            got = { GlobalState.weather, GlobalState.open.shops, GetStateBagValue("global", "weather"),
+                Player(0).state.weather == nil, GetStateBagValue("player:0", "weather") == nil }
+            "#,
+        )
+        .unwrap();
+    assert!(run_for(&server, 3).is_empty());
+    assert_eq!(server.eval("return got").unwrap(), json!(["rain", 3, "rain", true, true]));
+    assert_eq!(server.eval("return heard").unwrap(), json!([["global", "weather", "rain", true]]));
+    let sets: Vec<_> = said.borrow().iter().filter(|(x, _)| x == "player_data.set").cloned().collect();
+    assert_eq!(
+        sets,
+        vec![
+            ("player_data.set".into(), vec![json!(0), json!("weather"), json!("rain")]),
+            ("player_data.set".into(), vec![json!(0), json!("open"), json!({"shops": 3})]),
+        ]
+    );
+
+    let (game, _) = data_vm(false);
+    game.load("t", "player_data.set(0, 'weather', 'rain')").unwrap();
+    game.load_fivem(
+        "c.lua",
+        r#"
+        heard = {}
+        AddStateBagChangeHandler("", "global", function(bag, key, value) heard[#heard + 1] = { bag, key, value } end)
+        before = GlobalState.weather
+        "#,
+    )
+    .unwrap();
+    game.load("t", "player_data.set(0, 'weather', 'sun')").unwrap();
+    assert!(game.fire("player_data", &[json!(0), json!("weather"), json!("sun")]).is_empty());
+    assert!(run_for(&game, 3).is_empty());
+    assert_eq!(game.eval("return { before, GlobalState.weather }").unwrap(), json!(["rain", "sun"]));
+    assert_eq!(game.eval("return heard").unwrap(), json!([["global", "weather", "sun"]]));
 }
 
 /// A game reads its own bag and the others' as the server set them, and
@@ -495,7 +550,8 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
                 DoesEntityExist = function() return ped ~= 0 and not gone end,
                 IsEntityDead = function() return not gone and dead end,
                 GetEntityHealth = function() return if gone or dead then 0 else 200 end,
-                GetEntityCoords = function() if gone then return 0, 0, 0 end return at[1], at[2], at[3] end,
+                GetEntityCoords = function() if gone or unread then return 0, 0, 0 end return at[1], at[2], at[3] end,
+                _coords = function() if gone or unread then return nil end return { at[1], at[2], at[3] } end,
             }
             "#,
         )
@@ -588,6 +644,20 @@ fn spawnmanagers_exports_are_answered_in_the_game() {
     vm.load_fivem("h.lua", "exports.spawnmanager:spawnPlayer({ x = 0, y = 0, z = 0 })").unwrap();
     assert!(run_for(&vm, 30).is_empty());
     assert_eq!(vm.eval("return got").unwrap(), json!([0]));
+    // A ped that is there and alive, but whose place the game doesn't give: a
+    // spawn near the origin isn't confirmed by the zeros of a failed read.
+    vm.load("t", "got, unread = {}, true at = { 40, 40, 40 }").unwrap();
+    vm.load_fivem("k.lua", "exports.spawnmanager:spawnPlayer()").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!(["here"]), "no point: alive is enough");
+    vm.load("t", "got, teleport.to = {}, function() end").unwrap();
+    vm.load_fivem("l.lua", "exports.spawnmanager:spawnPlayer({ x = 1, y = 0, z = 0 })").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return #got").unwrap(), json!(0), "a failed read near the origin is no place");
+    vm.load("t", "unread, at = false, { 1, 0, 0 }").unwrap();
+    assert!(run_for(&vm, 30).is_empty());
+    assert_eq!(vm.eval("return got").unwrap(), json!([1]), "heard once the game gives the place");
+    vm.load("t", "teleport.to = function(x, y, z) at = { x, y, z } end").unwrap();
     vm.load("t", "got, gone = {}, true").unwrap();
     vm.load_fivem("i.lua", "exports.spawnmanager:spawnPlayer({ x = 1, y = 1, z = 1 }) exports.spawnmanager:spawnPlayer({ x = 30, y = 30, z = 30 })").unwrap();
     assert!(run_for(&vm, 30).is_empty());
@@ -720,6 +790,97 @@ fn an_info_file_without_convars_still_reads() {
     )
     .unwrap();
     assert_eq!(new.convars["k"], "v");
+}
+
+#[test]
+fn resource_enumeration_and_cross_resource_metadata_work() {
+    let calls = crate::Calls::default();
+    let core_info = Info {
+        meta: [
+            ("version".into(), vec!["2.4".into()]),
+            ("tag".into(), vec!["auth".into(), "sql".into()]),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let (core_vm, _) = vm_named("core", true, &core_info, Some(&calls));
+    let core_vm = Rc::new(core_vm);
+    calls.publish(&core_vm);
+
+    let app_info = Info {
+        meta: [("version".into(), vec!["1.0".into()])].into(),
+        ..Default::default()
+    };
+    let (app_vm, _) = vm_named("app", true, &app_info, Some(&calls));
+    // Own metadata is already readable before `publish`.
+    assert_eq!(
+        app_vm
+            .eval("return GetResourceMetadata('app', 'version')")
+            .unwrap(),
+        json!("1.0")
+    );
+    let app_vm = Rc::new(app_vm);
+    calls.publish(&app_vm);
+
+    assert_eq!(
+        app_vm
+            .eval(
+                r#"
+                local names = {}
+                for i = 0, GetNumResources() - 1 do
+                    table.insert(names, GetResourceByFindIndex(i))
+                end
+                return {
+                    count = GetNumResources(),
+                    names = names,
+                    neg = GetResourceByFindIndex(-1) == nil,
+                    oob = GetResourceByFindIndex(2) == nil,
+                    frac = GetResourceByFindIndex(0.5) == nil,
+                    ver = GetResourceMetadata('core', 'version'),
+                    tags_n = GetNumResourceMetadata('core', 'tag'),
+                    tag0 = GetResourceMetadata('core', 'tag', 0),
+                    tag1 = GetResourceMetadata('core', 'tag', 1),
+                    tag_oob = GetResourceMetadata('core', 'tag', 2) == nil,
+                    tag_neg = GetResourceMetadata('core', 'tag', -1) == nil,
+                    missing_n = GetNumResourceMetadata('ghost', 'version'),
+                    missing_v = GetResourceMetadata('ghost', 'version') == nil,
+                    nil_res = GetResourceMetadata(nil, 'version') == nil,
+                    nil_key = GetResourceMetadata('core', nil) == nil,
+                    false_idx = GetResourceMetadata('core', 'version', false) == nil,
+                    nil_count = GetNumResourceMetadata(nil, 'version'),
+                }
+                "#
+            )
+            .unwrap(),
+        json!({
+            "count": 2,
+            "names": ["app", "core"],
+            "neg": true,
+            "oob": true,
+            "frac": true,
+            "ver": "2.4",
+            "tags_n": 2,
+            "tag0": "auth",
+            "tag1": "sql",
+            "tag_oob": true,
+            "tag_neg": true,
+            "missing_n": 0,
+            "missing_v": true,
+            "nil_res": true,
+            "nil_key": true,
+            "false_idx": true,
+            "nil_count": 0,
+        })
+    );
+
+    calls.withdraw("core");
+    assert_eq!(app_vm.eval("return GetNumResources()").unwrap(), json!(1));
+    assert_eq!(
+        app_vm
+            .eval("return { GetNumResourceMetadata('core', 'tag'), GetResourceMetadata('core', 'version') == nil }")
+            .unwrap(),
+        json!([0, true])
+    );
 }
 
 #[test]
@@ -941,6 +1102,166 @@ fn an_export_that_is_declared_but_not_defined_is_an_error_for_its_caller() {
     let radar = running(&calls, "radar", &[], "");
     let e = radar.eval("return exports.garage:Lock()").unwrap_err();
     assert!(e.contains("Lock is not defined"), "{e}");
+}
+
+#[test]
+fn invoking_resource_and_resource_state_track_cross_resource_exports() {
+    let calls = crate::Calls::default();
+    let _core = running(
+        &calls,
+        "core",
+        &[],
+        "exports('who', function() return GetInvokingResource() end)",
+    );
+    let _mid = running(
+        &calls,
+        "mid",
+        &[],
+        r#"
+        exports('inner_self', function()
+            return GetInvokingResource(), exports.core:who()
+        end)
+        exports('reentered', function()
+            return GetInvokingResource()
+        end)
+        exports('with_self_and_reentry', function()
+            local a = GetInvokingResource()
+            local s1, c1 = exports.mid:inner_self()
+            local b = GetInvokingResource()
+            local ok = pcall(function() exports.mid:boom() end)
+            local c = GetInvokingResource()
+            local r = exports.app:call_mid_reentered()
+            local d = GetInvokingResource()
+            return a, s1, c1, b, ok, c, r, d
+        end)
+        exports('boom', function()
+            assert(GetInvokingResource() == 'mid')
+            error('self boom')
+        end)
+        exports('thread_now', function()
+            local outer_before = GetInvokingResource()
+            local inside_thread, self_in_thread, deeper_in_thread
+            Citizen.CreateThreadNow(function()
+                inside_thread = GetInvokingResource()
+                self_in_thread = exports.mid:reentered()
+                deeper_in_thread = exports.core:who()
+            end)
+            local outer_after = GetInvokingResource()
+            return outer_before, inside_thread == nil, self_in_thread, deeper_in_thread, outer_after
+        end)
+        exports('bounce', function() return GetInvokingResource(), exports.core:who(), GetInvokingResource() end)
+        "#,
+    );
+    let app = running(
+        &calls,
+        "app",
+        &[],
+        r#"
+        exports('local_who', function() return GetInvokingResource() end)
+        exports('call_mid_reentered', function() return exports.mid:reentered() end)
+        exports('none', function() end)
+        exports('tuple_with_nils', function()
+            return 1, nil, 'three', nil, 5, nil
+        end)
+        exports('waits', function()
+            local before = GetInvokingResource()
+            Wait(5)
+            local after = GetInvokingResource()
+            return nil, before, after, nil
+        end)
+        "#,
+    );
+
+    assert_eq!(
+        app.eval("return GetInvokingResource() == nil").unwrap(),
+        json!(true)
+    );
+    assert_eq!(
+        app.eval("return { GetResourceState('app'), GetResourceState('core'), GetResourceState('missing_res') }")
+            .unwrap(),
+        json!(["started", "started", "missing"])
+    );
+    assert_eq!(
+        app.eval("return exports.app:local_who()").unwrap(),
+        json!("app")
+    );
+    // Exact return arity and nil preservation on self-exports (0 values and >4 values with nils).
+    assert_eq!(
+        app.eval("return select('#', exports.app:none())").unwrap(),
+        json!(0)
+    );
+    assert_eq!(
+        app.eval(
+            r#"
+            local n = select('#', exports.app:tuple_with_nils())
+            local a, b, c, d, e, f = exports.app:tuple_with_nils()
+            return { n, a == 1, b == nil, c == 'three', d == nil, e == 5, f == nil }
+            "#
+        )
+        .unwrap(),
+        json!([6, true, true, true, true, true, true])
+    );
+    // Self-export called inside a cross-resource export honors the innermost frame,
+    // cleans up on error, and yields to deeper cross-resource re-entry.
+    assert_eq!(
+        app.eval("return { exports.mid:with_self_and_reentry() }")
+            .unwrap(),
+        json!(["app", "mid", "mid", "app", false, "app", "app", "app"])
+    );
+    assert_eq!(
+        app.eval("return { exports.mid:bounce() }").unwrap(),
+        json!(["app", "mid", "app"])
+    );
+    // An unrelated coroutine started immediately via CreateThreadNow inside a
+    // cross-resource export must not inherit the outer cross-resource caller.
+    assert_eq!(
+        app.eval("return { exports.mid:thread_now() }").unwrap(),
+        json!(["app", true, "mid", "mid", "app"])
+    );
+    // Self-export that waits keeps its caller context only on its own coroutine.
+    app.eval(
+        r#"
+        wait_obs = {}
+        Citizen.CreateThread(function()
+            wait_obs.entry = GetInvokingResource() == nil
+            local n = select('#', exports.app:waits())
+            local a, b, c, d = exports.app:waits()
+            wait_obs.n = n
+            wait_obs.ok = (a == nil and b == 'app' and c == 'app' and d == nil)
+            wait_obs.exit = GetInvokingResource() == nil
+        end)
+        Citizen.CreateThread(function()
+            wait_obs.other_before = GetInvokingResource() == nil
+            Wait(2)
+            wait_obs.other_during = GetInvokingResource() == nil
+        end)
+        "#,
+    )
+    .unwrap();
+    assert!(app.tick().is_empty());
+    assert_eq!(
+        app.eval("return GetInvokingResource() == nil").unwrap(),
+        json!(true)
+    );
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(app.tick().is_empty());
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(app.tick().is_empty());
+    assert_eq!(
+        app.eval("return { wait_obs.entry, wait_obs.n, wait_obs.ok, wait_obs.exit, wait_obs.other_before, wait_obs.other_during }")
+            .unwrap(),
+        json!([true, 4, true, true, true, true])
+    );
+    assert_eq!(
+        app.eval("return GetInvokingResource() == nil").unwrap(),
+        json!(true)
+    );
+
+    calls.withdraw("core");
+    assert_eq!(
+        app.eval("return GetResourceState('core')").unwrap(),
+        json!("missing")
+    );
 }
 
 /// The chat suggestions a resource passed on, in order, of `said`.
@@ -1171,10 +1492,21 @@ waypoint = function() if wp then return 10, 20, 30 end return nil end
 weapon = { current = function() return "362c337e" end, remove = log("weapon.remove") }
 ammo = { count = function() return 12, 250 end, fill = log("ammo.fill") }
 health = { set = log("health.set"), revive = function(...) __log("health.revive", ...) return false end }
+car = { engine = log("car.engine"), repair = log("car.repair"), health = function() return if car_body then { body = car_body, parts = 0 } else nil end }
+anim = { play = function(dict, ...) if dict == "" then error("bad dictionary") end __log("anim.play", dict, ...) end,
+    stop = log("anim.stop"), playing = function() return true end,
+    is = function(dict, clip) return (anim_state or {})[dict .. "/" .. clip] end }
+screen = { fade = function(...) __log("screen.fade", ...) return fade_ok ~= false end,
+    faded = function() local c = cover or { 0, 0 } return c[1], c[2] end }
+wanted = { get = function() return 2 end, set = log("wanted.set"), clear = log("wanted.clear"), set_max = log("wanted.set_max") }
+ped = { set = log("ped.set"), face = log("ped.face") }
+me = function() return { id = 3 } end
 input.block = log("input.block")
 __fivem.game = {
     PlayerPedId = function() return 11 end,
     VehToNet = function(v) return if v == 22 then 900 else 0 end,
+    GetVehiclePedIsIn = function(p) return if p == 11 and in_car then in_car else 0 end,
+    GetPedInVehicleSeat = function(v, s) return if v == in_car and s == -1 and driver then 11 else 0 end,
     DoesBlipExist = function(b) return b == 5 end,
     RemoveBlip = log("RemoveBlip"),
 }
@@ -1196,6 +1528,74 @@ fn game_vm() -> (Vm, Said) {
 /// Only the calls the mocks wrote down, in order.
 fn logged(said: &Said) -> Vec<(String, Vec<Json>)> {
     said.borrow().iter().filter(|(name, _)| !name.contains(' ') && name != "notice").cloned().collect()
+}
+
+/// FiveM's engine, repair and body health go through sixm's car functions,
+/// for the car the player drives (or is in, to read) only.
+#[test]
+fn car_calls_go_through_sixms_car_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        in_car, driver, car_body = 22, true, 0.75
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleEngineOn(22, true, false)
+        SetVehicleFixed(22)
+        SetVehicleEngineOn(33, false, true, true)
+        SetVehicleFixed(33)
+        got = { GetVehicleBodyHealth(22), GetVehicleBodyHealth(33) }
+        driver = false
+        SetVehicleEngineOn(22, false, true, true)
+        SetVehicleFixed(22)
+        table.insert(got, GetVehicleBodyHealth(22))
+        in_car = nil
+        table.insert(got, GetVehicleBodyHealth(22))
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return got").unwrap(), json!([750, 1000, 750, 1000]));
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("car.engine".into(), vec![json!(false)]),
+            ("car.engine".into(), vec![json!(true)]),
+            ("car.repair".into(), vec![]),
+        ]
+    );
+}
+
+/// Freezing, invincibility and heading of the player's own character go
+/// through `ped.set` and `ped.face`; another entity or player is left as it
+/// is. `PlayerId()` is the prelude's own, from the host's `me`.
+#[test]
+fn ped_holds_go_through_sixms_ped_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        FreezeEntityPosition(me, true)
+        FreezeEntityPosition(99, true)
+        SetEntityInvincible(me, false)
+        SetPlayerInvincible(PlayerId(), 1)
+        SetPlayerInvincible(5, true)
+        SetPlayerInvincible(-1, false)
+        SetEntityHeading(me, 450.5)
+        SetEntityHeading(99, 10)
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("ped.set".into(), vec![json!({"frozen": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.set".into(), vec![json!({"invincible": true})]),
+            ("ped.set".into(), vec![json!({"invincible": false})]),
+            ("ped.face".into(), vec![json!(90.5)]),
+        ]
+    );
 }
 
 /// What FiveM scripts change in the game goes through sixm's own functions,
@@ -1268,6 +1668,91 @@ fn game_calls_go_through_sixms_own_functions() {
     assert_eq!(
         vm.fivem_missing(["SetEntityCoords(a) GetSelectedPedWeapon(a) IsControlJustPressed(0, 38) CreateVehicle(a) IsModelValid(m) HasModelLoaded(m)"].into_iter()),
         ["CreateVehicle", "HasModelLoaded", "IsModelValid"]
+    );
+}
+
+/// Animations, fades and the wanted level go through sixm's anim, screen and
+/// wanted, for the player's own character; the loading screen needs nothing.
+#[test]
+fn anims_fades_and_wanted_go_through_sixms_own_functions() {
+    let (vm, said) = game_vm();
+    vm.load_fivem(
+        "c.lua",
+        r#"
+        local me = PlayerPedId()
+        local smoke = "amb@world_human_smoking@male@male_a@idle_a"
+        -- What sixm says of each clip: the loop plays, the next one still loads.
+        anim_state = { [smoke .. "/idle_a"] = "playing", ["mp_common/givetake1_a"] = "asked" }
+        RequestAnimDict(smoke)
+        local ready = HasAnimDictLoaded(smoke)
+        TaskPlayAnim(me, smoke, "idle_a", 8.0, -8.0, -1, 49, 0, false, false, false)
+        local on = IsEntityPlayingAnim(me, smoke, "idle_a", 3)
+        local other = IsEntityPlayingAnim(me, smoke, "idle_b", 3)
+        TaskPlayAnim(me, "mp_common", "givetake1_a", 8.0, 8.0, 2000, 0, 0, false, false, false)
+        local loading = IsEntityPlayingAnim(me, "mp_common", "givetake1_a", 3)
+        local still = IsEntityPlayingAnim(me, smoke, "idle_a", 3)
+        TaskPlayAnim(99, "mp_common", "givetake1_a", 8.0, 8.0, 2000, 0, 0, false, false, false)
+        TaskPlayAnim(me, "", "x", 8.0, 8.0, -1, 1, 0)
+        StopAnimTask(me, "mp_common", "givetake1_a", 2.0)
+        StopAnimTask(99, smoke, "idle_a", 2.0)
+        ClearPedTasksImmediately(me)
+        ShutdownLoadingScreen()
+        ShutdownLoadingScreenNui()
+
+        -- The cover as sixm draws it: going black, black, lifting by itself.
+        local function fade() return { IsScreenFadingOut(), IsScreenFadedOut(), IsScreenFadingIn(), IsScreenFadedIn() } end
+        local fades = { fade() }
+        DoScreenFadeOut(500)
+        cover = { 0.4, 1 }
+        fades[2] = fade()
+        cover = { 1, 1 }
+        fades[3] = fade()
+        cover = { 0.6, 0 }
+        fades[4] = fade()
+        -- Asked again where it can't be drawn: nothing shows, it is not black.
+        cover, fade_ok = { 0, 0 }, false
+        DoScreenFadeOut(500)
+        fades[5] = fade()
+        DoScreenFadeIn(0)
+
+        local stars = { GetPlayerWantedLevel(PlayerId()), GetPlayerWantedLevel(99) }
+        SetPlayerWantedLevel(PlayerId(), 3, false)
+        SetPlayerWantedLevelNow(PlayerId(), false)
+        SetPlayerWantedLevel(99, 3, false)
+        ClearPlayerWantedLevel(PlayerId())
+        SetMaxWantedLevel(0)
+        got = { ready, on, other, loading, still, fades, stars }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        vm.eval("return got").unwrap(),
+        json!([
+            true, true, false, false, true,
+            [
+                [false, false, false, true],
+                [true, false, false, false],
+                [false, true, false, false],
+                [false, false, true, false],
+                [false, false, false, true]
+            ],
+            [2, 0]
+        ])
+    );
+    assert_eq!(
+        logged(&said),
+        vec![
+            ("anim.play".into(), vec![json!("amb@world_human_smoking@male@male_a@idle_a"), json!("idle_a"), json!({"mode": "loop"})]),
+            ("anim.play".into(), vec![json!("mp_common"), json!("givetake1_a"), json!({"mode": "once", "duration": 2000})]),
+            ("anim.stop".into(), vec![json!(2), json!("mp_common"), json!("givetake1_a")]),
+            ("anim.stop".into(), vec![json!(0)]),
+            ("screen.fade".into(), vec![json!(1), json!(500)]),
+            ("screen.fade".into(), vec![json!(1), json!(500)]),
+            ("screen.fade".into(), vec![json!(0), json!(0)]),
+            ("wanted.set".into(), vec![json!(3)]),
+            ("wanted.clear".into(), vec![]),
+            ("wanted.set_max".into(), vec![json!(0)]),
+        ]
     );
 }
 
@@ -1374,4 +1859,56 @@ fn perform_http_request_goes_through_the_hosts_http_request_on_the_server_only()
             assert!(asked.borrow().is_empty(), "a player's game never asks");
         }
     }
+}
+
+#[test]
+fn cloud_posix_utc_and_local_time_return_valid_components() {
+    let (vm, _) = vm(true, &Info::default());
+    assert_eq!(
+        vm.eval(
+            r#"
+            local ts = GetCloudTimeAsInt()
+            local py, pm, pd, ph, pmin, ps = GetPosixTime()
+            local uy, um, ud, uh, umin, us = GetUtcTime()
+            local ly, lm, ld, lh, lmin, ls = GetLocalTime()
+            return {
+                type(ts) == "number" and ts > 1700000000,
+                py >= 2024 and pm >= 1 and pm <= 12 and pd >= 1 and pd <= 31 and ph >= 0 and ph <= 23 and pmin >= 0 and pmin <= 59 and ps >= 0 and ps <= 60,
+                uy == py and um == pm and ud == pd,
+                ly >= 2024 and lm >= 1 and lm <= 12 and ld >= 1 and ld <= 31 and lh >= 0 and lh <= 23 and lmin >= 0 and lmin <= 59 and ls >= 0 and ls <= 60,
+            }
+            "#
+        )
+        .unwrap(),
+        json!([true, true, true, true])
+    );
+}
+
+
+#[test]
+fn register_client_event_and_ped_player_dead_aliases() {
+    let (vm, _) = vm_with("radar", false, &Info::default(), None, |vm, _| {
+        vm.load(
+            "mocks",
+            "__fivem.game = { PlayerPedId = function() return 77 end, IsEntityDead = function(e) return e == 77 end }",
+        )
+        .unwrap();
+    });
+    vm.load_fivem(
+        "ev.lua",
+        r#"
+        local seen
+        RegisterClientEvent("demo:ping", function(v) seen = v end)
+        TriggerEvent("demo:ping", 42)
+        GOT = {
+            seen,
+            IsPedDeadOrDying(PlayerPedId(), true),
+            IsPedDeadOrDying(88, true),
+            IsPlayerDead(PlayerId()),
+            IsPlayerDead(PlayerId() + 1),
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(vm.eval("return GOT").unwrap(), json!([42, true, false, true, false]));
 }

@@ -8,6 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+base64 = "0.22"
 larp-net = { path = "../../crates/larp-net" }
 tokio = { version = "1.47", features = ["rt-multi-thread", "macros", "signal", "time", "sync", "net"] }
 clap.workspace = true

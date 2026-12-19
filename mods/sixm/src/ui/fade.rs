@@ -116,6 +116,16 @@ impl Fades {
         self.0.values().map(|f| f.alpha(now)).fold(0.0, f32::max)
     }
 
+    /// `owner`'s own cover at `now`, as `screen.faded` gives it: how dark it
+    /// is (0 to 1) and where it is going (`to`, or 0 once the hold is over
+    /// and it lifts). `(0, 0)` with no cover.
+    pub fn state(&self, owner: &str, now: f64) -> (f32, f32) {
+        match self.0.get(owner) {
+            Some(f) if !f.over(now) => (f.alpha(now), if now >= f.lift_at { 0.0 } else { f.to }),
+            _ => (0.0, 0.0),
+        }
+    }
+
     pub fn has(&self, owner: &str) -> bool {
         self.0.contains_key(owner)
     }

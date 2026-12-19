@@ -29,7 +29,7 @@ pub(super) struct DonorPart {
 }
 
 impl Donor {
-    fn key(&self) -> u64 {
+    pub(super) fn key(&self) -> u64 {
         self.key.strip_prefix("0x").and_then(|k| u64::from_str_radix(k, 16).ok()).unwrap_or(0)
     }
     /// Whether it is one part at its finest detail. A named model is one part, put on the donor's
@@ -87,11 +87,6 @@ struct Held {
 type Book = BTreeMap<u64, Held>;
 static TAKEN: Mutex<Book> = Mutex::new(BTreeMap::new());
 
-/// How far apart two boxes are: the sum of how far each face is from the other's (m).
-fn mismatch(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> f32 {
-    (0..3).map(|k| (a.0[k] - b.0[k]).abs() + (a.1[k] - b.1[k]).abs()).sum()
-}
-
 fn book() -> std::sync::MutexGuard<'static, Book> {
     TAKEN.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -125,49 +120,6 @@ pub(super) fn release(resource: &str) {
     give_up(&mut book(), resource);
 }
 
-/// Donors for `resource`'s named shapes (name, box), in order: each the nearest box among those
-/// held for no other model (a model's own, running or given up, is given back first by name).
-/// Nothing is taken here: the start that succeeds commits the picks ([`commit`]).
-pub(super) fn assign(resource: &str, shapes: &[(String, ([f32; 3], [f32; 3]))]) -> Result<Vec<&'static Donor>, String> {
-    assign_from(table(), &book(), resource, shapes)
-}
-
-fn assign_from<'a>(
-    table: &'a [Donor],
-    book: &Book,
-    resource: &str,
-    shapes: &[(String, ([f32; 3], [f32; 3]))],
-) -> Result<Vec<&'a Donor>, String> {
-    let before: BTreeMap<String, u64> =
-        book.iter().filter(|(_, h)| h.resource == resource).map(|(k, h)| (h.name.clone(), *k)).collect();
-    // A donor is kept for one model of one resource: another resource, or another name in the
-    // same one (a rename), never gets it while the server runs.
-    let others = |k: u64, name: &str| book.get(&k).is_some_and(|h| h.resource != resource || h.name != name);
-    let mut out = Vec::new();
-    let mut mine = Vec::new();
-    for (name, shape) in shapes {
-        let free = |d: &&Donor| !others(d.key(), name) && !mine.contains(&d.key());
-        // The donor it had, if still free: a restart changes nothing.
-        let again = before.get(name).and_then(|k| table.iter().filter(free).find(|d| d.key() == *k));
-        let best = again.or_else(|| {
-            table.iter().filter(free).min_by(|a, b| {
-                let (ma, mb) = (mismatch(a.main_box().unwrap_or(*shape), *shape), mismatch(b.main_box().unwrap_or(*shape), *shape));
-                ma.partial_cmp(&mb).unwrap_or(std::cmp::Ordering::Equal).then(a.key().cmp(&b.key()))
-            })
-        });
-        let Some(d) = best else {
-            let resting = book.values().filter(|h| !h.running).count();
-            return Err(format!(
-                "no free donor left for model {name:?} ({} in the table, {resting} kept for stopped resources until the server restarts)",
-                table.len()
-            ));
-        };
-        mine.push(d.key());
-        out.push(d);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 pub(super) fn test_table() -> Vec<Donor> {
     let sha = |c: char| std::iter::repeat_n(c, 64).collect::<String>();
@@ -184,89 +136,6 @@ pub(super) fn test_table() -> Vec<Donor> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bx(h: f32) -> ([f32; 3], [f32; 3]) {
-        ([-h, -h, 0.], [h, h, 2. * h])
-    }
-
-    /// A start of `r` that succeeds: picked, then committed.
-    fn start(t: &[Donor], book: &mut Book, r: &str, shapes: &[(String, ([f32; 3], [f32; 3]))]) -> Result<Vec<String>, String> {
-        let chosen = assign_from(t, book, r, shapes)?;
-        let picks = shapes.iter().zip(&chosen).map(|((n, _), d)| (n.clone(), d.key())).collect();
-        commit_into(book, r, &picks);
-        Ok(chosen.iter().map(|d| d.key.clone()).collect())
-    }
-
-    #[test]
-    fn the_nearest_free_box_is_given_and_kept_over_a_restart() {
-        let t = test_table();
-        let mut book = BTreeMap::new();
-        let a = start(&t, &mut book, "r1", &[("bench".into(), bx(1.8)), ("post".into(), bx(0.4))]).unwrap();
-        assert_eq!(a, ["0x00000000000000b2", "0x00000000000000a1"]);
-        // Another resource gets what is left.
-        assert_eq!(start(&t, &mut book, "r2", &[("kiosk".into(), bx(1.9))]).unwrap(), ["0x00000000000000c3"]);
-        // A restart of r1 keeps its donors, even listed the other way round.
-        let a2 = start(&t, &mut book, "r1", &[("post".into(), bx(0.4)), ("bench".into(), bx(1.8))]).unwrap();
-        assert_eq!(a2, ["0x00000000000000a1", "0x00000000000000b2"]);
-        // None left: refused, and nothing half handed out.
-        assert!(start(&t, &mut book, "r3", &[("x".into(), bx(1.))]).is_err());
-        assert_eq!(book.len(), 3);
-    }
-
-    #[test]
-    fn checks_and_failed_starts_take_no_donor() {
-        let t = test_table();
-        let book = BTreeMap::new();
-        // Any number of loads that never start (a check, a start that fails later): nothing kept.
-        for _ in 0..10 {
-            assert!(assign_from(&t, &book, "checked", &[("a".into(), bx(1.8)), ("b".into(), bx(0.4)), ("c".into(), bx(8.))]).is_ok());
-        }
-        assert!(book.is_empty());
-    }
-
-    #[test]
-    fn a_donor_given_up_goes_to_no_other_resource_until_the_server_restarts() {
-        let t = test_table();
-        let mut book = BTreeMap::new();
-        start(&t, &mut book, "r1", &[("a".into(), bx(1.8)), ("b".into(), bx(0.4))]).unwrap();
-        // A restart without "b": its donor is no longer running, but kept for r1.
-        start(&t, &mut book, "r1", &[("a".into(), bx(1.8))]).unwrap();
-        // Stopped: "a"'s donor is kept too.
-        give_up(&mut book, "r1");
-        assert!(given_in(&book, "r1").is_empty());
-        // Another resource gets neither, even the nearest box: only the one never used.
-        assert_eq!(start(&t, &mut book, "r2", &[("z".into(), bx(1.8))]).unwrap(), ["0x00000000000000c3"]);
-        let e = start(&t, &mut book, "r3", &[("y".into(), bx(1.8))]).unwrap_err();
-        assert!(e.contains("2 kept for stopped resources until the server restarts"), "{e}");
-        // r1 comes back: each model gets its own again, by name.
-        assert_eq!(start(&t, &mut book, "r1", &[("b".into(), bx(0.4)), ("a".into(), bx(1.8))]).unwrap(),
-            ["0x00000000000000a1", "0x00000000000000b2"]);
-    }
-
-    #[test]
-    fn a_renamed_model_gets_another_donor_not_the_old_names() {
-        let t = test_table();
-        let mut book = BTreeMap::new();
-        assert_eq!(start(&t, &mut book, "r1", &[("bench".into(), bx(1.8))]).unwrap(), ["0x00000000000000b2"]);
-        // Renamed in a restart of the same resource: players may still show bench on b2.
-        // The next nearest box, never b2.
-        assert_eq!(start(&t, &mut book, "r1", &[("seat".into(), bx(1.8))]).unwrap(), ["0x00000000000000a1"]);
-        // Two models swapping names in one restart don't swap donors either.
-        let mut book = BTreeMap::new();
-        start(&t, &mut book, "r1", &[("a".into(), bx(1.8)), ("b".into(), bx(8.))]).unwrap();
-        let e = start(&t, &mut book, "r1", &[("b".into(), bx(1.8)), ("a".into(), bx(8.)), ("c".into(), bx(1.))]);
-        assert_eq!(e.unwrap(), ["0x00000000000000c3", "0x00000000000000b2", "0x00000000000000a1"],
-            "each keeps its donor by name");
-        // The old name, back again, gets its donor back.
-        let mut book = BTreeMap::new();
-        start(&t, &mut book, "r1", &[("bench".into(), bx(1.8))]).unwrap();
-        start(&t, &mut book, "r1", &[("seat".into(), bx(1.8))]).unwrap();
-        assert_eq!(start(&t, &mut book, "r1", &[("bench".into(), bx(1.8))]).unwrap(), ["0x00000000000000b2"]);
-    }
-
-    fn given_in(book: &Book, r: &str) -> Vec<u64> {
-        book.iter().filter(|(_, h)| h.running && h.resource == r).map(|(k, _)| *k).collect()
-    }
 
     #[test]
     fn names_are_plain() {
@@ -290,11 +159,7 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), table().len(), "no donor twice");
-        // A prop-sized shape (the docs' knot) gets a donor near its size.
-        let knot = ([-1.04, -1.21, 0.83], [1.27, 1.21, 1.77]);
-        let given = assign_from(table(), &Book::new(), "built-in-table-test", &[("knot".into(), knot)]).unwrap();
-        let (lo, hi) = given[0].main_box().unwrap();
-        let side = (0..3).map(|i| hi[i] - lo[i]).fold(0f32, f32::max);
-        assert!((1.0..6.0).contains(&side), "the knot's donor has a largest side of {side}");
+        // The template every named model is shaped like until its own shape goes in.
+        assert!(table().iter().any(|d| d.key() == 0x441b_6c55_5b26_8ee6 && d.one_part()));
     }
 }

@@ -1137,6 +1137,31 @@ fn a_weapon_is_found_in_the_hand_or_stowed() {
     assert_eq!(carried_at(0x362c_337e, holds), None);
 }
 
+/// Off with `SIXM_NO_CARRIED_WEAPONS=1`: ours aren't sent and copies keep
+/// whatever they were handed, as before carried weapons were shared.
+pub fn carried_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("SIXM_NO_CARRIED_WEAPONS").as_deref() == Ok("1"))
+}
+
+/// Every weapon `ped` carries, in the hand or stowed, as the game says at
+/// each carry place: 32-bit hashes, without unarmed. None when the game
+/// answered at no place (no ped, or not now).
+pub fn carried(m: &Mod, ped: Guid) -> Option<Vec<u32>> {
+    let mut answered = false;
+    let mut out = Vec::new();
+    for at in CARRIED_AT {
+        let mut hash = 0u64;
+        let r = m.call(n::GET_CURRENT_PED_WEAPON, &Args::new().guid(ped).ptr(&raw mut hash).int(at).bool(false));
+        answered |= r.is_some();
+        if r.is_some_and(|r| r.bool()) {
+            let w = (hash & 0xffff_ffff) as u32;
+            if w != 0 && u64::from(w) != UNARMED { out.push(w); }
+        }
+    }
+    answered.then(|| larp_net::proto::carried_list(out))
+}
+
 /// Takes `weapon` from `ped`, in the hand or stowed. None: it carries none
 /// that could be found; false: the game would not say which one it is.
 /// `_REMOVE_WEAPON_FROM_PED_BY_GUID(ped, &guid, 0)`, checked live.

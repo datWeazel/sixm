@@ -207,6 +207,9 @@ local function to_all(kind: string, from: number, text: string?)
 	end
 	print(kind == "me" and ("* " .. logged(from) .. " " .. t) or (logged(from) .. ": " .. t))
 	net.emit(-1, "chat:add", line(kind, from, t))
+	-- For the other server scripts (FiveM's `chatMessage`): what was said,
+	-- once it passed the checks.
+	emit("chat:said", from, kind, t)
 end
 
 net.on("chat:message", function(src: number, text: any)

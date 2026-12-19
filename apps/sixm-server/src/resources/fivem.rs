@@ -178,10 +178,17 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
     if !unused.is_empty() {
         x.notes.push(format!("files sixm can't use (models, maps, sounds made for FiveM): {}", unused.into_iter().collect::<Vec<_>>().join(" ")));
     }
-    for d in said.list("dependency").iter().chain(said.list("dependencie")) {
-        if !d.starts_with('/') {
-            x.notes.push(format!("it asks for the resource {d}: exports between resources are not there yet"));
+    let mut dependencies = Vec::new();
+    for d in said.list("dependency") {
+        if d.starts_with('/') {
+            continue;
         }
+        if !matches!(d.as_str(), "oxmysql" | "mysql-async")
+            && !dir.parent().is_some_and(|root| root.join(d).is_dir())
+        {
+            x.notes.push(format!("depends on {d}: resource folder not found"));
+        }
+        dependencies.push(d.clone());
     }
     let manifest = Manifest {
         stream: true,
@@ -195,6 +202,7 @@ fn load_mode(dir: &Path, name: &str, checking: bool) -> Result<(Manifest, Fx), S
         models: Vec::new(),
         ui_page: page,
         autostart: true,
+        dependencies,
         voice: None,
     };
     Ok((manifest, Fx { said, texts, notes: x.notes }))

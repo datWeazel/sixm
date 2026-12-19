@@ -67,6 +67,8 @@ struct Loaded {
     module: usize,
     ticks: Vec<(TickFn, usize)>,
     unloads: Vec<(TickFn, usize)>,
+    stopping: bool,
+    reload_pending: bool,
     commands: Vec<(String, CommandFn, usize)>,
     script_filters: Vec<(ScriptStartFn, usize)>,
     /// Whether the mod asked for the bare content.
@@ -227,7 +229,7 @@ extern "C" fn api_bare_content(on: bool) {
 /// loaded mod is asked (none hold the mods' lock while they run).
 pub(crate) fn script_may_start(hash: u32) -> bool {
     let filters: Vec<(u32, ScriptStartFn, usize)> =
-        mods().loaded.iter().flat_map(|l| l.script_filters.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
+        mods().loaded.iter().filter(|l| !l.stopping).flat_map(|l| l.script_filters.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
     let mut allowed = true;
     for (id, f, user) in filters {
         match as_mod(id, || f(hash, user as *mut c_void)) {
@@ -485,6 +487,8 @@ fn load(file: &Path) -> bool {
             module: module as usize,
             ticks: Vec::new(),
             unloads: Vec::new(),
+            stopping: false,
+            reload_pending: false,
             commands: Vec::new(),
             script_filters: Vec::new(),
             bare: false,
@@ -511,14 +515,61 @@ fn load(file: &Path) -> bool {
     true
 }
 
+/// Retain reload requests until the old instance can be released.
+fn request_reload(id: u32) {
+    if let Some(l) = mods().loaded.iter_mut().find(|l| l.id == id) {
+        l.reload_pending = true;
+    }
+}
+
+fn resume_reload(id: u32) -> Option<(String, bool)> {
+    let file = mods().loaded.iter().find(|l| l.id == id && l.reload_pending)?.source.clone();
+    let name = unload(id)?;
+    let ok = load(&file);
+    Some((name, ok))
+}
+
+fn resume_pending_reloads() {
+    let ids: Vec<u32> = mods().loaded.iter().filter(|l| l.reload_pending).map(|l| l.id).collect();
+    for id in ids {
+        if let Some((name, ok)) = resume_reload(id) {
+            tracing::info!("mods: reload {name}: {}", if ok { "done" } else { "failed; see log" });
+        }
+    }
+}
+
 /// Unloads the mod `id`: its unload callbacks, then all it registered, and
 /// its DLL. On the game thread between ticks (or with no title code of the
 /// mod's running).
 fn unload(id: u32) -> Option<String> {
     use windows_sys::Win32::Foundation::FreeLibrary;
-    let unloads = mods().loaded.iter().find(|l| l.id == id).map(|l| l.unloads.clone())?;
+    let unloads = {
+        let mut m = mods();
+        let loaded = m.loaded.iter_mut().find(|l| l.id == id)?;
+        if loaded.stopping {
+            Vec::new()
+        } else {
+            loaded.stopping = true;
+            loaded.unloads.clone()
+        }
+    };
     for (f, user) in unloads {
         let _ = as_mod(id, || f(user as *mut c_void));
+    }
+    // Optional for older mods. Keep the DLL and its state until it releases
+    // game-owned references. Never run unload callbacks a second time.
+    let module = mods().loaded.iter().find(|l| l.id == id)?.module;
+    let check = unsafe {
+        windows_sys::Win32::System::LibraryLoader::GetProcAddress(
+            module as _, c"larp_mod_can_unload".as_ptr().cast()
+        )
+    };
+    if let Some(check) = check {
+        let check: extern "C" fn() -> bool = unsafe { std::mem::transmute(check) };
+        if !check() {
+            tracing::debug!("mods: unload deferred until game references are released");
+            return None;
+        }
     }
     let gone = {
         let mut m = mods();
@@ -577,6 +628,7 @@ fn watch(folder: &Path) -> Vec<String> {
             .loaded
             .iter()
             .filter_map(|l| {
+                if l.stopping || l.reload_pending { return None; }
                 let t = changed_at(&l.source);
                 (t.is_some() && t != l.changed && settled(t)).then(|| (l.id, l.source.clone()))
             })
@@ -589,9 +641,9 @@ fn watch(folder: &Path) -> Vec<String> {
             did.push(format!("unloaded {name} (its DLL is gone)"));
         }
     }
-    for (id, file) in changed {
-        if let Some(name) = unload(id) {
-            let ok = load(&file);
+    for (id, _) in changed {
+        request_reload(id);
+        if let Some((name, ok)) = resume_reload(id) {
             did.push(format!("reloaded {name}{}", if ok { "" } else { " (failed; see the log)" }));
             notice("larp", format!("mod {name} reloaded"), Duration::from_secs(3));
         }
@@ -701,8 +753,11 @@ fn run_tick() {
             tracing::info!("mods: {did}");
         }
     }
+    if tick.is_multiple_of(30) {
+        resume_pending_reloads();
+    }
     let ticks: Vec<(u32, TickFn, usize)> =
-        mods().loaded.iter().flat_map(|l| l.ticks.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
+        mods().loaded.iter().filter(|l| !l.stopping).flat_map(|l| l.ticks.iter().map(move |(f, u)| (l.id, *f, *u))).collect();
     for (id, f, user) in ticks {
         if as_mod(id, || f(user as *mut c_void)).is_err() {
             tracing::warn!("mods: a tick of mod #{id} panicked");
@@ -828,9 +883,12 @@ fn run_command(id: &str, line: &str) {
                 return error(&format!("no mod `{rest}` loaded"));
             }
             let mut said = Vec::new();
-            for (id, file) in ids {
-                if let Some(name) = unload(id) {
-                    said.push(format!("{name}: {}", if load(&file) { "reloaded" } else { "unloaded, and failed to load again" }));
+            for (id, _) in ids {
+                request_reload(id);
+                if let Some((name, ok)) = resume_reload(id) {
+                    said.push(format!("{name}: {}", if ok { "reloaded" } else { "unloaded, and failed to load again" }));
+                } else {
+                    said.push(format!("mod #{id}: reload deferred"));
                 }
             }
             if rest.is_empty()
@@ -953,7 +1011,7 @@ fn run_command(id: &str, line: &str) {
             ok("shown for 5 s");
         }
         other => {
-            let found = mods().loaded.iter().find_map(|l| {
+            let found = mods().loaded.iter().filter(|l| !l.stopping).find_map(|l| {
                 l.commands.iter().find(|(name, _, _)| name.eq_ignore_ascii_case(other)).map(|(_, f, u)| (l.id, *f, *u))
             });
             let Some((mod_id, f, user)) = found else {

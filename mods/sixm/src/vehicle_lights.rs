@@ -1935,7 +1935,7 @@ pub(crate) fn apply(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2585,7 +2585,9 @@ mod tests {
         assert!(!sync.grace_active());
     }
 
-    mod fake_host {
+    /// A game host for tests: it records the natives called and answers
+    /// each with 0, or with what [`fake_host::answer`] set for it.
+    pub(crate) mod fake_host {
         use super::*;
         use std::cell::RefCell;
         use std::ffi::{c_char, c_void};
@@ -2595,6 +2597,7 @@ mod tests {
         pub struct Host {
             pub siren_on: bool,
             pub calls: Vec<(u64, Vec<u64>)>,
+            pub answers: std::collections::HashMap<u64, u64>,
         }
 
         thread_local! {
@@ -2611,6 +2614,11 @@ mod tests {
                 h.calls.push((hash, slice.to_vec()));
                 unsafe {
                     std::ptr::write_bytes(out, 0, 4);
+                }
+                if let Some(&value) = h.answers.get(&hash) {
+                    unsafe {
+                        out.write(value);
+                    }
                 }
                 if hash == IS_VEHICLE_SIREN_ON {
                     unsafe {
@@ -2682,6 +2690,11 @@ mod tests {
 
         pub fn take_calls() -> Vec<(u64, Vec<u64>)> {
             HOST.with_borrow_mut(|h| std::mem::take(&mut h.calls))
+        }
+
+        /// What the native `hash` gives from now on.
+        pub fn answer(hash: u64, value: u64) {
+            HOST.with_borrow_mut(|h| h.answers.insert(hash, value));
         }
 
         pub fn set_siren_on(on: bool) {

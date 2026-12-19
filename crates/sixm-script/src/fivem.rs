@@ -273,6 +273,7 @@ impl Vm {
         (|| {
             host.raw_set("env", self.env.clone())?;
             host.raw_set("null", Value::NULL)?;
+            *self.fivem_meta.borrow_mut() = info.meta.clone();
             let meta = lua.create_table()?;
             for (k, v) in &info.meta {
                 meta.raw_set(k.as_str(), lua.create_sequence_from(v.iter().map(String::as_str))?)?;
@@ -300,15 +301,69 @@ impl Vm {
             })?)
         })().map_err(err)?;
         // `exports[res]:name(...)`: `call`, but a refusal is an error, as in FiveM.
-        let (calls, deadline) = (self.calls.clone(), self.deadline.clone());
+        let (calls, deadline, caller) = (self.calls.clone(), self.deadline.clone(), self.name.clone());
         let call = lua.create_function(
             move |lua, (resource, name, args): (String, String, Variadic<Value>)| {
                 let hub = calls.borrow().clone();
-                hub.call(lua, deadline.get(), &resource, &name, args)
+                hub.call(lua, deadline.get(), &caller, &resource, &name, args)
                     .map_err(mlua::Error::runtime)
             },
         );
         host.raw_set("call", call.map_err(err)?).map_err(err)?;
+        let (calls, me) = (self.calls.clone(), self.name.clone());
+        host.raw_set(
+            "invoking",
+            lua.create_function(move |lua, ()| {
+                let thread = lua.current_thread().to_pointer() as usize;
+                Ok(calls.borrow().invoker_for(&me, thread))
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls = self.calls.clone();
+        host.raw_set(
+            "resource_state",
+            lua.create_function(move |_, resource: String| {
+                Ok(if calls.borrow().has(&resource) { "started" } else { "missing" })
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_count = self.calls.clone();
+        host.raw_set(
+            "resource_count",
+            lua.create_function(move |_, ()| Ok(calls_count.borrow().count())).map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_index = self.calls.clone();
+        host.raw_set(
+            "resource_by_index",
+            lua.create_function(move |_, index: isize| {
+                Ok(usize::try_from(index).ok().and_then(|i| calls_index.borrow().by_index(i)))
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_meta = self.calls.clone();
+        host.raw_set(
+            "resource_meta",
+            lua.create_function(move |_, (res, key, index): (String, String, isize)| {
+                Ok(usize::try_from(index)
+                    .ok()
+                    .and_then(|i| calls_meta.borrow().metadata(&res, &key, i)))
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
+        let calls_meta_count = self.calls.clone();
+        host.raw_set(
+            "resource_meta_count",
+            lua.create_function(move |_, (res, key): (String, String)| {
+                Ok(calls_meta_count.borrow().metadata_count(&res, &key))
+            })
+            .map_err(err)?,
+        )
+        .map_err(err)?;
         self.load("sixm-fivem", PRELUDE)
     }
 

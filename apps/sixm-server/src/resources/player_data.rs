@@ -21,6 +21,10 @@
 //! that key's ([`larp_net::server::Handle::emit_to_key`]): a number given
 //! to someone new never gets what was meant for the one before.
 //!
+//! Player [`SERVER`] (0, a number no player gets) is the server itself: its
+//! values are the server's global data (FiveM's `GlobalState`). They are
+//! always public, every game gets them, and they stay until removed.
+//!
 //! In the game, these come as event [`EVENT`]: `("set", id, key, value)`
 //! (a nil value: removed) and `("gone", id)`.
 
@@ -30,6 +34,8 @@ use sixm_script::Json;
 
 /// The event the games get player data in; scripts may not send it.
 pub const EVENT: &str = "sixm:pdata";
+/// The server's own data, global to every game: no player has this number.
+pub const SERVER: u32 = 0;
 /// Longest key, in bytes.
 pub const LONGEST_KEY: usize = 64;
 /// Most keys with a value, and most keys marked private, on one player.
@@ -110,7 +116,7 @@ impl PlayerData {
         }
         self.forget(id);
         let args = vec![Json::from("gone"), Json::from(id)];
-        self.bags.iter().map(|(&to, b)| Out { id: to, who: b.who.clone(), args: args.clone() }).collect()
+        self.bags.iter().filter(|(to, _)| **to != SERVER).map(|(&to, b)| Out { id: to, who: b.who.clone(), args: args.clone() }).collect()
     }
 
     fn forget(&mut self, id: u32) {
@@ -124,7 +130,7 @@ impl PlayerData {
         if let Some(why) = bad_key(key) {
             return Err(why);
         }
-        let bag = self.bags.get_mut(&id).ok_or("no such player")?;
+        let bag = self.bag(id).ok_or("no such player")?;
         if value.is_null() {
             if bag.values.remove(key).is_some() {
                 self.dirty.insert((id, key.to_owned()));
@@ -145,6 +151,19 @@ impl PlayerData {
         Ok(())
     }
 
+    /// Player `id`'s data, made for [`SERVER`] when first needed.
+    fn bag(&mut self, id: u32) -> Option<&mut Bag> {
+        if id == SERVER {
+            return Some(self.bags.entry(SERVER).or_insert_with(|| Bag {
+                who: String::new(),
+                values: BTreeMap::new(),
+                private: BTreeSet::new(),
+                others_have: BTreeSet::new(),
+            }));
+        }
+        self.bags.get_mut(&id)
+    }
+
     /// `key`'s value on player `id`, if it has one.
     pub fn get(&self, id: u32, key: &str) -> Option<&Json> {
         self.bags.get(&id)?.values.get(key)
@@ -157,6 +176,9 @@ impl PlayerData {
     pub fn set_private(&mut self, id: u32, key: &str, private: bool) -> Result<(), String> {
         if let Some(why) = bad_key(key) {
             return Err(why);
+        }
+        if id == SERVER {
+            return Err("the server's own data is for everyone".into());
         }
         let bag = self.bags.get_mut(&id).ok_or("no such player")?;
         let changed = if private {
@@ -194,7 +216,9 @@ impl PlayerData {
                 Some(value.clone())
             };
             let who = bag.who.clone();
-            out.push(Out { id: owner, who, args: set_args(owner, &key, value) });
+            if owner != SERVER {
+                out.push(Out { id: owner, who, args: set_args(owner, &key, value) });
+            }
             if let Some(v) = tell_others {
                 for (&to, b) in &self.bags {
                     if to != owner {
@@ -230,6 +254,29 @@ mod tests {
         d.joined(1, "alice");
         d.joined(2, "bob");
         d
+    }
+
+    /// The server's own data (player 0) reaches every game, those in now and
+    /// those who join later; it is never private, and stays when players go.
+    #[test]
+    fn the_servers_own_data_is_global() {
+        let mut d = two();
+        d.set(SERVER, "weather", json!("rain")).unwrap();
+        let out = d.flush();
+        for id in [1, 2] {
+            assert_eq!(got(&out, id), [(0, "weather".into(), json!("rain"))]);
+        }
+        assert!(out.iter().all(|o| o.id != SERVER), "nobody is player 0");
+        assert!(d.set_private(SERVER, "weather", true).is_err());
+        let late = d.joined(3, "carol");
+        assert_eq!(got(&late, 3), [(0, "weather".into(), json!("rain"))]);
+        let gone = d.left(1, "alice");
+        assert!(gone.iter().all(|o| o.id != SERVER));
+        assert_eq!(d.get(SERVER, "weather"), Some(&json!("rain")));
+        d.set(SERVER, "weather", Json::Null).unwrap();
+        let out = d.flush();
+        assert_eq!(got(&out, 2), [(0, "weather".into(), Json::Null)]);
+        assert_eq!(d.get(SERVER, "weather"), None);
     }
 
     #[test]

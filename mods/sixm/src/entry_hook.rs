@@ -78,7 +78,8 @@ pub(crate) fn near_jump(at: usize, to: usize, len: usize) -> Option<Vec<u8>> {
     Some(j)
 }
 
-/// Whether `bytes[..moved]` are pushes and one `sub rsp, imm8`, ending there.
+/// Whether `bytes[..moved]` are pushes, and at most one `sub rsp, imm8` ending there: none of
+/// them is relative, so they run anywhere.
 pub(crate) fn movable(bytes: &[u8], moved: usize) -> bool {
     if moved < 5 || moved > bytes.len() || 16 + moved + 14 > SLOT {
         return false;
@@ -93,7 +94,7 @@ pub(crate) fn movable(bytes: &[u8], moved: usize) -> bool {
             _ => return false,
         }
     }
-    false
+    i == m.len()
 }
 
 /// Compares the entries and builds their trampolines; nothing of the title
@@ -151,10 +152,14 @@ pub(crate) fn commit(ready: Ready) -> Result<Hooked, String> {
 
 /// The entries as they were; then time for calls already in ours to leave.
 pub(crate) fn restore(hooked: &Hooked) {
+    restore_entries(hooked);
+    std::thread::sleep(std::time::Duration::from_millis(200));
+}
+
+pub(crate) fn restore_entries(hooked: &Hooked) {
     for (at, bytes) in &hooked.restore {
         crate::pool::patch(*at, bytes);
     }
-    std::thread::sleep(std::time::Duration::from_millis(200));
 }
 
 #[cfg(test)]
@@ -176,5 +181,8 @@ mod tests {
         assert!(!movable(&[0x56, 0x48, 0x83, 0xEC, 0x30], 4));
         assert!(!movable(&[0x56, 0x48, 0x83, 0xEC, 0x30, 0x0F, 0x88], 7));
         assert!(!movable(&[0xE8, 0, 0, 0, 0], 5));
+        // Pushes alone, ending on a whole one (the stores' place functions).
+        assert!(movable(&[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC], 5));
+        assert!(!movable(&[0x41, 0x56, 0x56, 0x57, 0x41, 0x55], 5));
     }
 }

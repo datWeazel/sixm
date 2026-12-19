@@ -271,16 +271,24 @@ fn now_ms() -> u64 {
 
 /// The view's CSS pixel size in device pixels.
 fn scale(view: &WebView) -> f64 {
+    let controller = view.controller();
     let mut raster = 1.0;
-    let read = view
-        .controller()
+    let raster = controller
         .cast::<ICoreWebView2Controller3>()
-        .and_then(|c| unsafe { c.RasterizationScale(&mut raster) });
-    if read.is_ok() && raster > 0.0 {
-        raster
-    } else {
-        1.0
-    }
+        .and_then(|c| unsafe { c.RasterizationScale(&mut raster) })
+        .map(|_| raster);
+    let mut zoom = 1.0;
+    let zoom = unsafe { controller.ZoomFactor(&mut zoom) }.map(|_| zoom);
+    css_scale(raster.ok(), zoom.ok())
+}
+
+/// The DevTools protocol places input in CSS pixels, and a view's own zoom
+/// (`MenuScale`, at 1440p and up) makes those larger than device pixels, as
+/// the display scale does. Leaving the zoom out put every click that much
+/// further from the page's corner than the pointer.
+fn css_scale(raster: Option<f64>, zoom: Option<f64>) -> f64 {
+    let usable = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+    usable(raster) * usable(zoom)
 }
 
 /// Sends the next call of the view's sequence once the one before it is
@@ -337,5 +345,33 @@ fn finish(state: &Rc<RefCell<State>>, seq: u64, outcome: Outcome, json: &str) {
     if let Some(answer) = answer {
         let v: Value = serde_json::from_str(json).unwrap_or(Value::Null);
         answer(v["result"]["value"].clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::css_scale;
+
+    #[test]
+    fn input_follows_the_views_zoom_as_well_as_the_display_scale() {
+        // 1440p, 100% display scale: the menus are zoomed by 1440/1080.
+        let zoom = 1440.0 / 1080.0;
+        assert_eq!(css_scale(Some(1.0), Some(zoom)), zoom);
+        // The bottom-right corner of the game lands on the page's, not past it.
+        assert_eq!(2560.0 / css_scale(Some(1.0), Some(zoom)), 1920.0);
+        // 4K at 150% display scale, zoomed to fill it.
+        assert_eq!(css_scale(Some(1.5), Some(4.0 / 3.0)), 2.0);
+        // 1080p, or a page without a zoom of its own: as before.
+        assert_eq!(css_scale(Some(1.0), Some(1.0)), 1.0);
+        assert_eq!(css_scale(Some(1.25), None), 1.25);
+    }
+
+    #[test]
+    fn unreadable_or_odd_scales_count_as_one() {
+        for bad in [None, Some(0.0), Some(-1.0), Some(f64::NAN), Some(f64::INFINITY)] {
+            assert_eq!(css_scale(bad, bad), 1.0);
+            assert_eq!(css_scale(bad, Some(2.0)), 2.0);
+            assert_eq!(css_scale(Some(2.0), bad), 2.0);
+        }
     }
 }

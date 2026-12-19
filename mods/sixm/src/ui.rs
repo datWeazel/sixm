@@ -253,6 +253,14 @@ pub fn can_fade() -> bool {
     ui().is_some() && sixm_egui::status().error.is_none()
 }
 
+/// Whether a fade is being drawn now: egui is in use, has not failed, and
+/// has drawn a frame. A request taken before the first frame is not shown
+/// until then, and none is once drawing failed.
+pub fn fade_shown() -> bool {
+    let status = sixm_egui::status();
+    ui().is_some() && status.error.is_none() && status.drawn > 0
+}
+
 /// How dark the screen is from `screen.fade` from the next frame on, 0 clear
 /// to 1 black. Set again each tick; 0 once nothing holds a fade.
 pub fn set_fade(alpha: f32) {

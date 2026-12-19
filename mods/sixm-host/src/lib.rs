@@ -13,7 +13,11 @@ mod pad;
 
 // Increment for every distinct released host, independent of the client build.
 #[unsafe(no_mangle)]
-pub static SIXM_HELPER_VERSION: [u8; 24] = *b"SIXM-HOST-V1:0000000001;";
+pub static SIXM_HELPER_VERSION: [u8; 24] = *b"SIXM-HOST-V1:0000000002;";
+
+/// Signals that this host polls larp_mod_can_unload before releasing a mod.
+#[unsafe(no_mangle)]
+pub extern "C" fn larp_host_deferred_unload_v1() {}
 
 static EXISTING_API_HOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 

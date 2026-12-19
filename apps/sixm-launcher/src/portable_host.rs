@@ -98,6 +98,35 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_v1_helper_to_v2() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("sixm_host.dll");
+        let old = helper(1);
+        let new = helper(2);
+        fs::write(&dest, &old).unwrap();
+        assert!(install_bytes(&dest, &new, &sha256_hex(&new), || Ok(true)).is_err());
+        assert_eq!(fs::read(&dest).unwrap(), old);
+        install_bytes(&dest, &new, &sha256_hex(&new), || Ok(false)).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), new);
+        assert_eq!(fs::read(dest.with_extension("dll.before-launcher.bak")).unwrap(), old);
+    }
+
+    #[test]
+    #[ignore = "requires SIXM_TEST_OLD_HOST and SIXM_TEST_NEW_HOST"]
+    fn upgrades_real_v1_helper_in_temporary_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("sixm_host.dll");
+        let old = fs::read(std::env::var_os("SIXM_TEST_OLD_HOST").unwrap()).unwrap();
+        let new = fs::read(std::env::var_os("SIXM_TEST_NEW_HOST").unwrap()).unwrap();
+        assert_eq!(larp_net::host_release::version(&old), Ok(1));
+        assert_eq!(larp_net::host_release::version(&new), Ok(2));
+        fs::write(&dest, &old).unwrap();
+        install_bytes(&dest, &new, &sha256_hex(&new), || Ok(false)).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), new);
+        assert_eq!(fs::read(dest.with_extension("dll.before-launcher.bak")).unwrap(), old);
+    }
+
+    #[test]
     fn two_pinned_plays_preserve_the_verified_newer_host() {
         let dir = tempfile::tempdir().unwrap();
         let mods = dir.path();

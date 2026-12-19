@@ -726,9 +726,10 @@ fn main() {
     }
 }
 
-/// Says why the server can't run. Opened by a double-click, its window would
-/// close with the reason in it: Enter is waited for.
-fn stop(why: String) {
+/// Says why the server can't run, and ends with code 1 so a supervisor or a
+/// script sees the failure. Opened by a double-click, its window would close
+/// with the reason in it: Enter is waited for first.
+fn stop(why: String) -> ! {
     eprintln!("{why}");
     // A build `restart` just put in that can't start gives way to the one before.
     restart::failed_start();
@@ -736,6 +737,7 @@ fn stop(why: String) {
         eprintln!("\nPress Enter to close.");
         let _ = std::io::stdin().read_line(&mut String::new());
     }
+    std::process::exit(1);
 }
 
 /// What a bot says in chat.
@@ -1376,8 +1378,7 @@ fn serve(
         let bind = match larp_net::client::resolve(&bind) {
             Ok(b) => b,
             Err(e) => {
-                stop(format!("--bind: {e}"));
-                return None;
+                stop(format!("--bind: {e}"))
             }
         };
         // Another server on this PC may have the port: the next free one then
@@ -1393,8 +1394,7 @@ fn serve(
                 Ok(s) => break s,
                 Err(_) if public.is_none() && at.port() != 0 && at.port() < bind.port().saturating_add(9) && std::net::UdpSocket::bind(at).is_err() => at.set_port(at.port() + 1),
                 Err(e) => {
-                    stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port()));
-                    return None;
+                    stop(format!("could not start: {e} (is UDP port {} in use?)", bind.port()))
                 }
             }
         };

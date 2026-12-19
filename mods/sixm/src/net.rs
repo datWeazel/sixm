@@ -435,7 +435,7 @@ fn open(m: &Mod, addr: &str) -> Result<String, String> {
         let n = net();
         (n.pin.clone(), n.share_fluxer)
     };
-    let client = Client::connect_game(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache")).map_err(|e| format!("Check the address and port with the host. {e}"))?;
+    let client = Client::connect_game_with_model_keys(addr, &name, identity, pin.as_deref(), Some(crate::update::BUILD), share, m.data_dir().join("stream-cache"), crate::own_models::keyed_model_support()).map_err(|e| format!("Check the address and port with the host. {e}"))?;
     DELIVERY.lock().unwrap_or_else(|e| e.into_inner()).start(None);
     crate::things::stop();
     // Mutes use this server's session numbers, not global player identities.
@@ -1238,6 +1238,44 @@ fn shared_objects_are_counted_not_logged_one_by_one() {
 
 /// Logs the client's events, sends the player's state 20 times a second
 /// (and records it, if recording) and steers the puppets.
+/// How often our carried weapons are read.
+const CARRIED_EVERY: Duration = Duration::from_secs(1);
+
+/// Sends the weapons we carry, stowed or in hand, when they change or we are
+/// on a new connection (each connection counts in [`CONNECTION`], so one that
+/// keeps our player id still hears the list), read once a [`CARRIED_EVERY`].
+fn send_carried(m: &Mod, c: &Client) {
+    if world::carried_off() { return; }
+    static LAST: Mutex<(Option<Instant>, Option<(u64, Vec<u32>)>)> = Mutex::new((None, None));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0.is_some_and(|at| at.elapsed() < CARRIED_EVERY) { return; }
+    last.0 = Some(Instant::now());
+    if c.with_view(|v| v.id).is_none() { return; }
+    let id = u64::from(CONNECTION.load(Ordering::Relaxed));
+    let Some(me) = game::player_ped(m) else { return };
+    let Some(weapons) = world::carried(m, me) else { return };
+    if !carried_due(last.1.as_ref(), id, &weapons) { return; }
+    if c.carried(weapons.clone()) {
+        m.log(&format!("net: sending our weapons: {} carried", weapons.len()));
+    }
+    // Kept even when the server didn't agree, so the list isn't asked again each second.
+    last.1 = Some((id, weapons));
+}
+
+/// Whether a carried list is to be sent: new, changed, or on a new connection.
+fn carried_due(last: Option<&(u64, Vec<u32>)>, id: u64, weapons: &[u32]) -> bool {
+    last.is_none_or(|(was_id, was)| *was_id != id || was.as_slice() != weapons)
+}
+
+#[test]
+fn carried_weapons_are_sent_once_per_change_and_connection() {
+    assert!(carried_due(None, 1, &[]));
+    let sent = (1, vec![5, 9]);
+    assert!(!carried_due(Some(&sent), 1, &[5, 9]));
+    assert!(carried_due(Some(&sent), 1, &[5]));
+    assert!(carried_due(Some(&sent), 2, &[5, 9]), "a new connection is told again, the same list too");
+}
+
 pub fn tick(m: &Mod) {
     combat::fall::begin_frame();
     if CLEAR_ON_TICK.swap(false, Ordering::AcqRel) { clear_replicas(m); }
@@ -1600,6 +1638,9 @@ pub fn tick(m: &Mod) {
     {
         m.log(&format!("net: sending our clothes: {} items", items.len()));
         c.look_with_variants(items, variants);
+    }
+    if connected && let Some(c) = n.client.as_ref() {
+        crate::timed(m, "our weapons", || send_carried(m, c));
     }
     let now = Instant::now();
     let due = n.send_gate.interval_due(now);

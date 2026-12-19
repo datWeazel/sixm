@@ -1375,6 +1375,92 @@ mod tests {
         }
     }
 
+    /// Scripts that let joining players in, refuse them, or hold them until
+    /// the test answers.
+    #[derive(Default)]
+    struct Door {
+        asked: std::sync::Mutex<Vec<server::Joining>>,
+        held: std::sync::Mutex<Vec<tokio::sync::oneshot::Sender<Result<(), String>>>>,
+        /// How each attempt ended: `(attempt, Some(name))` in, `(attempt, None)` not.
+        ended: std::sync::Mutex<Vec<(u32, Option<String>)>>,
+    }
+
+    impl server::Scripts for Door {
+        fn connecting(&self, who: server::Joining, verdict: tokio::sync::oneshot::Sender<Result<(), String>>) {
+            match who.name.as_str() {
+                "mallory" => { let _ = verdict.send(Err("not on the list".into())); }
+                "bob" => self.held.lock().unwrap().push(verdict),
+                _ => { let _ = verdict.send(Ok(())); }
+            }
+            self.asked.lock().unwrap().push(who);
+        }
+        fn joined_after(&self, p: &PlayerInfo, attempt: Option<u32>) {
+            self.ended.lock().unwrap().push((attempt.unwrap_or(0), Some(p.name.clone())));
+        }
+        fn connect_ended(&self, attempt: u32) {
+            self.ended.lock().unwrap().push((attempt, None));
+        }
+        fn joined(&self, _: &PlayerInfo) {}
+        fn left(&self, _: &PlayerInfo, _: &'static str) {}
+        fn event(&self, _: u32, _: String, _: Vec<serde_json::Value>) {}
+        fn command(&self, _: u32, _: String) {}
+    }
+
+    /// The server's scripts are asked about each joining player, with their
+    /// proven key, before they are let in: they may refuse them with a reason,
+    /// or hold them until they answer.
+    #[test]
+    fn scripts_decide_who_comes_in() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let options = server::ServerOptions { bind: "127.0.0.1:0".parse().unwrap(), max_players: 8, ..Default::default() };
+        let server = rt.block_on(server::start(options, |_| {})).unwrap();
+        let door = std::sync::Arc::new(Door::default());
+        server.set_scripts(door.clone());
+        let addr = server.addr.to_string();
+
+        let alice_id = Identity::generate().unwrap();
+        let alice_key = alice_id.public_hex();
+        let alice = Client::connect(&addr, "alice", alice_id).unwrap();
+        assert!(wait_for(&alice, |v| v.id.is_some()).id.is_some(), "alice is let in");
+        let asked = door.asked.lock().unwrap().clone();
+        assert_eq!(asked, vec![server::Joining { attempt: 1, name: "alice".into(), key: Some(alice_key), fluxer: None }]);
+
+        let mallory = Client::connect(&addr, "mallory", Identity::generate().unwrap()).unwrap();
+        let refused = event(&mallory, |e| matches!(e, Event::Refused(_)));
+        assert_eq!(refused, Some(Event::Refused("not on the list".into())));
+        assert!(mallory.view().id.is_none());
+
+        let bob = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while door.held.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(bob.view().id.is_none(), "bob waits for the answer");
+        let verdict = door.held.lock().unwrap().pop().expect("bob was held");
+        verdict.send(Ok(())).unwrap();
+        assert!(wait_for(&bob, |v| v.id.is_some()).id.is_some(), "bob is let in once answered");
+        assert_eq!(server.players().len(), 2);
+        // Held again, then gone before the answer: that attempt ends too.
+        let carol = Client::connect(&addr, "bob", Identity::generate().unwrap()).unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while door.held.lock().unwrap().is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Its game is gone without a word: the server stops waiting after
+        // CONNECTING_WAIT at the latest.
+        carol.close();
+        let until = Instant::now() + server::CONNECTING_WAIT + Duration::from_secs(3);
+        while door.ended.lock().unwrap().len() < 4 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Each attempt ended once, the right way, under its own number.
+        let mut ended = door.ended.lock().unwrap().clone();
+        ended.sort();
+        assert_eq!(ended, [(1, Some("alice".into())), (2, None), (3, Some("bob".into())), (4, None)]);
+        drop((alice, mallory, bob, server));
+    }
+
     /// Resources: a player is told which to run at the welcome, fetches
     /// the bundle, hears of changes; events and commands reach the
     /// server's scripts, which hear of joins and leaves; too many events
@@ -1486,6 +1572,29 @@ mod tests {
         assert!(!seen.iter().any(|e| matches!(e, Event::Bundle(b) if *b == big)));
         old.close();
         handle.stop_resource("big");
+        events(&a, 100);
+
+        // Key support is independent of whether the client accepts large bundles.
+        let keyless = Bundle::new("keys", vec![], Default::default());
+        let keyed = Bundle::new("keys", vec![], [("models/key.model.json".into(), "{}".into())].into());
+        handle.start_resource_variants(keyed.clone(), None, Some(keyless.clone()));
+        let join = |name, bits| Client::connect_with_mod_bits(&server.addr.to_string(), name, Identity::generate().unwrap(), Some(bits)).unwrap();
+        let old = join("keyless", world::BIG_BUNDLES);
+        let new = join("keyed", world::KEYED_MODELS);
+        for (peer, expected, other) in [(&old, &keyless, &keyed), (&new, &keyed, &keyless)] {
+            let mut seen = events(peer, 300);
+            peer.fetch("keys");
+            for _ in 0..20 {
+                seen.extend(events(peer, 100));
+                if seen.iter().any(|e| matches!(e, Event::Bundle(_))) { break; }
+            }
+            assert!(seen.iter().any(|e| matches!(e, Event::Resources(r) if r.contains(&expected.reference()))), "{seen:?}");
+            assert!(seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == expected.hash)), "{seen:?}");
+            assert!(!seen.iter().any(|e| matches!(e, Event::Bundle(b) if b.hash == other.hash)), "{seen:?}");
+        }
+        old.close();
+        new.close();
+        handle.stop_resource("keys");
         events(&a, 100);
 
         // A changed resource and a stopped one reach those in.
@@ -2282,6 +2391,43 @@ mod tests {
     }
 
     #[test]
+    fn carried_weapons_reach_games_that_agreed_on_change_late_join_and_zone_return() {
+        let (_rt, server, addr) = serve();
+        let a = Client::connect(&addr, "Alice", Identity::generate().unwrap()).unwrap();
+        let b = Client::connect(&addr, "Bob", Identity::generate().unwrap()).unwrap();
+        // A game that didn't agree to carried weapons: never told, and can't tell.
+        let old = Client::connect_with_mod_bits(&addr, "Old", Identity::generate().unwrap(), Some(world::SHOVE)).unwrap();
+        let ia = wait_for(&a, |v| v.players.len() == 2).id.unwrap();
+        let ib = wait_for(&b, |v| v.players.len() == 2).id.unwrap();
+        wait_for(&old, |v| v.players.len() == 2);
+        let expect = |client: &Client, who: u32, weapons: &[u32]| {
+            let view = wait_for(client, |v| v.carried.get(&who).map(Vec::as_slice) == Some(weapons));
+            assert_eq!(view.carried.get(&who).map(Vec::as_slice), Some(weapons));
+        };
+        // Sorted, without zeros, each once.
+        assert!(a.carried(vec![22, 0, 11, 22]));
+        expect(&b, ia, &[11, 22]);
+        assert!(!old.carried(vec![5]), "nothing is sent without the feature");
+        // A late joiner gets what is already carried.
+        let c = Client::connect(&addr, "Cara", Identity::generate().unwrap()).unwrap();
+        expect(&c, ia, &[11, 22]);
+        // Another zone hears nothing, and is told again on its way back.
+        assert!(server.handle().set_zone(ib, 5));
+        wait_for(&b, |v| !v.players.contains_key(&ia));
+        assert!(!b.view().carried.contains_key(&ia), "a player gone takes their weapons");
+        assert!(a.carried(vec![33]));
+        expect(&c, ia, &[33]);
+        assert!(server.handle().set_zone(ib, 0));
+        expect(&b, ia, &[33]);
+        // An empty list is a list: nothing carried.
+        assert!(a.carried(vec![]));
+        expect(&b, ia, &[]);
+        old.command("carried_barrier");
+        assert!(event(&old, |e| matches!(e, Event::Notice(t) if t == "this server runs no resources")).is_some());
+        assert!(old.view().carried.is_empty());
+    }
+
+    #[test]
     fn people_left_behind_go_to_whoever_is_by_them() {
         let (_rt, server, addr) = serve();
         let a = Client::connect(&addr, "a", Identity::generate().unwrap()).unwrap();
@@ -2760,11 +2906,11 @@ mod tests {
         let server = rt.block_on(server::start(options, |l| eprintln!("server: {l}"))).unwrap();
         let addr = server.addr.to_string();
         // Legacy Build 193 client (no WANTED bit): SHARED_WANTED is stripped so police stay off.
-        let legacy_offer = world::offer().unwrap() & !world::WANTED;
+        let legacy_offer = world::offer_without(world::WANTED | world::KEYED_MODELS).unwrap();
         let legacy = Client::connect_with_mod_bits(&addr, "legacy-off", Identity::generate().unwrap(), Some(legacy_offer)).unwrap();
         let lv = wait_for(&legacy, |v| v.id.is_some());
         assert_eq!(lv.mod_bits & world::SHARED_WANTED, 0, "legacy game keeps the police away");
-        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES, "the other features stay");
+        assert_eq!(lv.mod_bits, world::SHOVE | world::COMPACT_POSE | world::COMPACT_STATE | world::CAR_LOOKS | world::LARGE_LOOKS | world::COMPACT_VOICE | world::RADIO_VOICE | world::RADIO2_VOICE | world::EMPTY_WORLD | world::STATION_AUDIO | world::PHONE_HELD | world::LOCAL_POPULATION | world::GRAPPLE | world::GRAPPLE_RENEW | world::GESTURES | world::GESTURE_READY | world::VOICE_EFFECTS | world::BIG_BUNDLES | world::CARRIED_WEAPONS, "the other features stay");
 
         // Build 194+ client (offers WANTED): keeps SHARED_WANTED negotiated so dynamic wanted
         // enabling or leaving a quiet start zone can still share vehicle stars; World::wanted=false

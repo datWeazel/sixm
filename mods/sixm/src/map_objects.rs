@@ -388,9 +388,13 @@ fn v3(a: [f32; 3]) -> Vector3 {
 
 /// Slots as title+0x4C129C0 reads them (as `held` makes its objects); the
 /// last is the id box's type.
-fn ask(m: &Mod, s: &Spec) {
+fn ask(m: &Mod, s: &Spec) -> bool {
     // A grown shape's boxes first: an object keeps the box it was made with.
     let grown = crate::own_models::fit_model(m, s.model);
+    if crate::own_models::is_keyed(s.model) && !grown {
+        m.log(&format!("map objects: {:016x} has no verified keyed shape; placement refused", s.model));
+        return false;
+    }
     // A stock model placed solid: collision from its own boxes (placed objects have none). A grown
     // one has its shape's already.
     if s.solid && !grown {
@@ -398,7 +402,7 @@ fn ask(m: &Mod, s: &Spec) {
     }
     let args = Args::new().u64(s.model).vector(v3(s.pos)).bool(false).bool(false).bool(false).bool(false).bool(false)
         .int(0).u64(0).u64(world::ID_BOX);
-    m.call(n::CREATE_OBJECT, &args);
+    m.call(n::CREATE_OBJECT, &args).is_some()
 }
 
 fn closest(m: &Mod, s: &Spec) -> Option<Guid> {
@@ -650,10 +654,14 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
                 } else if world::load_model(m, spec.model) {
                     let taken: Vec<Guid> = look.iter().map(|&j| &p.entries[j]).filter_map(|e| if let State::Shown(g) = e.state { Some(g) } else { None }).collect();
                     if site_empty(m, &spec, &taken) {
-                        ask(m, &spec);
                         asks += 1;
-                        p.entries[i].state = State::Asked(now);
-                        busy += 1;
+                        if ask(m, &spec) {
+                            p.entries[i].state = State::Asked(now);
+                            busy += 1;
+                        } else {
+                            unload(m, spec.model);
+                            p.entries[i].state = State::Wait(now + RETRY_AFTER);
+                        }
                     } else {
                         unload(m, spec.model);
                         p.entries[i].state = State::Wait(now + RETRY_AFTER);
@@ -709,8 +717,12 @@ fn look(m: &Mod, p: &mut Placer, now: Instant) {
         }
         p.entries[i].state = State::Loading(now);
         if world::load_model(m, spec.model) {
-            ask(m, &spec);
-            p.entries[i].state = State::Asked(now);
+            if ask(m, &spec) {
+                p.entries[i].state = State::Asked(now);
+            } else {
+                unload(m, spec.model);
+                p.entries[i].state = State::Wait(now + RETRY_AFTER);
+            }
         }
     }
     // In play from now on: only entries this look went through can have come into play.

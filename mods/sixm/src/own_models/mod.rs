@@ -8,6 +8,12 @@ mod collision;
 mod format;
 mod grow;
 mod hook;
+mod keys;
+
+pub(crate) fn keyed_model_support() -> bool {
+    keys::supported()
+}
+mod slots;
 mod swaps;
 mod watch;
 
@@ -146,6 +152,9 @@ trait Live: hook::Find {
     fn shapes(&self) -> Vec<bounds::Shape> {
         Vec::new()
     }
+    fn keyed_shapes(&self, _key: u64) -> Vec<bounds::Shape> {
+        Vec::new()
+    }
 }
 impl Live for Swaps {
     fn disable(&self) {
@@ -164,6 +173,9 @@ impl Live for swaps::Lazy {
     }
     fn shapes(&self) -> Vec<bounds::Shape> {
         swaps::Lazy::shapes(self)
+    }
+    fn keyed_shapes(&self, key: u64) -> Vec<bounds::Shape> {
+        self.shapes_for(Some(key))
     }
 }
 
@@ -191,7 +203,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     stuck: false,
 });
 /// A part the server sent, its stock part, and its plan (made off the game's thread).
-type Served = (format::Part, Stock, Result<grow::Plan, &'static str>);
+type Served = (format::Part, Stock, Result<grow::Plan, &'static str>, Option<Own>);
+/// A model under a key of its own ([`keys`]): (key, template key).
+type Own = (u64, u64);
 
 /// Resources' models read and planned by a worker, for the tick to take up: owner, the ask's
 /// number, the parts, what to log.
@@ -292,7 +306,7 @@ fn local_work() {
             if !live() {
                 return Err("no longer wanted".into());
             }
-            parts.push((p.clone(), st, grow::plan(p)));
+            parts.push((p.clone(), st, grow::plan(p), None));
             Ok(())
         });
         if live() {
@@ -317,8 +331,8 @@ fn take_local(m: &larp_mod_api::Mod, s: &mut State) {
         return m.log("models: yours were read, but the server's models, a watch or leaving free roam came first; models on again");
     }
     let mut lazy = swaps::Lazy::default();
-    for (p, st, plan) in &parts {
-        if let Err(e) = lazy.add_planned(p, *st, plan.clone()) {
+    for (p, st, plan, _) in &parts {
+        if let Err(e) = lazy.add_planned(p, *st, plan.clone(), None) {
             return m.log(&format!("models: yours can't be used: {e}"));
         }
     }
@@ -370,13 +384,13 @@ fn read_served(owner: &str, files: &[(String, String)], live: &dyn Fn() -> bool)
             return None;
         }
         match sent(text) {
-            Ok(p) if parts.len() + p.len() <= MAX_PARTS => {
+            Ok((p, own)) if parts.len() + p.len() <= MAX_PARTS => {
                 for (part, stock) in p {
                     if !live() {
                         return None;
                     }
                     let plan = grow::plan(&part);
-                    parts.push((part, stock, plan));
+                    parts.push((part, stock, plan, own));
                 }
             }
             Ok(_) => said.push(format!("models: [{owner}] {path}: more than {MAX_PARTS} parts in all, left out")),
@@ -494,7 +508,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
     match cmd {
         Command::Status => {
             return Ok(format!(
-                "models {} watch={} collision={} ({} model(s)) {:?} {}{}",
+                "models {} watch={} collision={} ({} model(s)) {:?} places={:?} {}{}",
                 match (&s.active, s.from_server) {
                     (Some(_), true) => "on (the server's)",
                     (Some(_), false) => "on (yours)",
@@ -504,6 +518,7 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
                 if collision::ON.load(Relaxed) { "on" } else { "off" },
                 collision::count(),
                 hook::counts(),
+                slots::placed(),
                 s.active.as_ref().map(|x| x.status()).unwrap_or_default(),
                 served(&s)
             ));
@@ -522,6 +537,24 @@ pub(super) fn command(m: &larp_mod_api::Mod, line: &str) -> Result<String, Strin
             return Ok("off for future loads".into());
         }
         Command::Find(_) => return Err("no proven name mapping; use models watch".into()),
+        Command::Registered => {
+            let base = crate::pool::title_at_hand().ok_or("the game isn't found")?;
+            let all = slots::registered(base);
+            let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("no LOCALAPPDATA")?)
+                .join("larp/mods-data/sixm/models");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let path = dir.join("registered.txt");
+            let text: String = all.iter().map(|(k, kind, slot)| format!("{k:016x} {kind} {slot}\n")).collect();
+            std::fs::write(&path, text).map_err(|e| e.to_string())?;
+            return Ok(format!("{} models with a shape slot written to models/registered.txt", all.len()));
+        }
+        Command::Keys => return Ok(keys::report()),
+        Command::Slot(key) => {
+            let base = crate::pool::title_at_hand().ok_or("the game isn't found")?;
+            return slots::slot_of(base, key)
+                .map(|(kind, slot)| format!("model {key:#018x}: store kind {kind}, slot {slot}"))
+                .ok_or_else(|| format!("model {key:#018x}: not in the model store"));
+        }
         Command::Collision(on) => {
             collision::ON.store(on, Release);
             return Ok(format!("collision from shapes {} for models not done yet", if on { "on" } else { "off" }));
@@ -685,11 +718,24 @@ fn fit_bounds(m: &larp_mod_api::Mod, a: &dyn Live) {
     }
 }
 
+/// The range reserved by the server for keyed models. Do not use the stock
+/// placement fallback for keys in this range, even after a client reload.
+pub(crate) fn is_keyed(key: u64) -> bool {
+    key >> 48 == 0x5a5a
+}
+
 /// Grows model `key`'s boxes around its grown parts now ([`bounds`]), if it has any.
 /// Whether the model has grown parts (its collision then comes from their shape).
 pub(crate) fn fit_model(m: &larp_mod_api::Mod, key: u64) -> bool {
     let Some(a) = STATE.lock().unwrap_or_else(|e| e.into_inner()).active.clone() else { return false };
-    let shapes = a.shapes();
+    let shapes = if is_keyed(key) {
+        if keys::known_slot(key).is_none() {
+            return false;
+        }
+        a.keyed_shapes(key)
+    } else {
+        a.shapes()
+    };
     if let Some(base) = (!shapes.is_empty()).then(crate::pool::title_at_hand).flatten() {
         let f = bounds::fit(base, key, &shapes);
         if f.info_grew || f.drawable_grew || f.buffer_grew {
@@ -882,6 +928,7 @@ pub(super) fn stop() {
     // With the callback disabled, WORK empty and all previous users drained,
     // a timeout here can only concern the permanent pass-through stub.
     let _stub_idle = hook::stop();
+    slots::unhook();
 }
 
 /// The maker for now (no maker tool yet): `OWN_MODELS_DIR=<folder with targets.json> cargo test -p sixm
@@ -957,6 +1004,11 @@ mod maker {
 #[serde(deny_unknown_fields)]
 struct Sent {
     version: u8,
+    /// A model of a key of its own ([`keys`]), shaped like the template `like` until ours goes in.
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    like: Option<String>,
     parts: Vec<SentPart>,
 }
 #[derive(serde::Deserialize)]
@@ -973,11 +1025,17 @@ struct SentPart {
 }
 
 /// One model file the server sent, as parts ready for the loader, every rule of `.s6mo` applied.
-fn sent(text: &str) -> Result<Vec<(format::Part, Stock)>, String> {
+fn sent(text: &str) -> Result<(Vec<(format::Part, Stock)>, Option<Own>), String> {
     let m: Sent = serde_json::from_str(text).map_err(|_| "not a model file")?;
     if m.version != 1 || !(1..=MAX_PARTS).contains(&m.parts.len()) {
         return Err("expected version 1 and 1..64 parts".into());
     }
+    let hex = |k: &str| u64::from_str_radix(k.strip_prefix("0x").unwrap_or(k), 16).ok().filter(|&k| k != 0);
+    let own = match (m.key.as_deref(), m.like.as_deref()) {
+        (None, None) => None,
+        (Some(k), Some(l)) => Some((hex(k).filter(|&key| is_keyed(key)).ok_or("a bad key")?, hex(l).ok_or("a bad template key")?)),
+        _ => return Err("a key without its template, or a template without its key".into()),
+    };
     let mut out = Vec::new();
     for p in m.parts {
         let target = Target { part: p.part, lod: p.lod, vertices: fp(p.points)?, indices: fp(p.triangles)? };
@@ -995,7 +1053,7 @@ fn sent(text: &str) -> Result<Vec<(format::Part, Stock)>, String> {
     }
     let (parts, stocks): (Vec<_>, Vec<_>) = out.iter().cloned().unzip();
     format::encode(&parts, &stocks).map_err(String::from)?;
-    Ok(out)
+    Ok((out, own))
 }
 
 fn served(s: &State) -> String {
@@ -1005,8 +1063,9 @@ fn served(s: &State) -> String {
     let parts: usize = s.served.iter().map(|(_, p)| p.len()).sum();
     let owners: Vec<_> = s.served.iter().map(|(o, _)| o.as_str()).collect();
     format!(
-        "; server sent {parts} part(s) from [{}]{}",
+        "; server sent {parts} part(s) from [{}], {} model(s) of their own keys{}",
         owners.join(", "),
+        keys::made(),
         if s.server_off { ", off by you" } else { "" }
     )
 }
@@ -1027,20 +1086,63 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
     }
     let mut lazy = swaps::Lazy::default();
     let mut taken = Vec::new();
+    let mut keyed = std::collections::BTreeMap::<u64, Vec<(&str, &Served)>>::new();
     for (owner, parts) in &s.served {
-        for (p, st, plan) in parts {
+        for part @ (p, st, plan, own) in parts {
+            if let Some((key, _)) = own {
+                keyed.entry(*key).or_default().push((owner, part));
+                continue;
+            }
             if taken.contains(&st.target.vertices) {
                 m.log(&format!("models: [{owner}] a stock part another resource already changes, skipped"));
                 continue;
             }
             taken.push(st.target.vertices);
-            if let Err(e) = lazy.add_planned(p, *st, plan.clone()) {
+            if let Err(e) = lazy.add_planned(p, *st, plan.clone(), None) {
                 m.log(&format!("models: [{owner}] {e}"));
             }
         }
     }
+    let mut staged = Vec::new();
+    for (key, parts) in keyed {
+        let Some(&(owner, (_, _, _, Some((_, like))))) = parts.first() else { continue };
+        let mut seen = Vec::new();
+        if parts.iter().any(|(o, (p, st, plan, own))| {
+            let vertex = st.target.vertices;
+            let conflict = *o != owner || *own != Some((key, *like)) || seen.contains(&vertex);
+            seen.push(vertex);
+            conflict || swaps::Lazy::check_plan(p, *st, plan).is_err()
+        }) {
+            m.log(&format!("models: [{owner}] {key:016x}: conflicting or invalid keyed parts"));
+            continue;
+        }
+        let route = swaps::SlotRoute::default();
+        let complete = parts.into_iter().all(|(_, (p, st, plan, _))| {
+            lazy.add_planned(p, *st, plan.clone(), Some((key, route.clone()))).is_ok()
+        });
+        if complete {
+            if let Some(slot) = keys::known_slot(key) {
+                // A fresh route has never been bound.
+                let _ = route.set(slot);
+            }
+            staged.push((owner, key, *like, route));
+        } else {
+            m.log(&format!("models: [{owner}] {key:016x}: could not stage every part"));
+        }
+    }
     let a: Arc<dyn Live> = Arc::new(lazy);
-    match hook::set(Some(a.clone() as Arc<dyn hook::Find>)) {
+    match after_shape_hook(
+        || hook::set(Some(a.clone() as Arc<dyn hook::Find>)),
+        || {
+            // make verifies the slot hook before calling the allocator. Each
+            // reserved shape slot binds its route before the key is published.
+            for (owner, key, like, route) in staged {
+                if let Err(e) = keys::make(key, like, &route) {
+                    m.log(&format!("models: [{owner}] {key:016x}: {e}"));
+                }
+            }
+        },
+    ) {
         Ok(()) => {
             s.active = Some(a);
             s.from_server = true;
@@ -1049,12 +1151,37 @@ fn refresh(m: &larp_mod_api::Mod, s: &mut State) -> bool {
         }
         Err(e) => {
             if !s.stuck {
-                m.log(&format!("models: the server's models can't be used here ({e}); tried again when something changes"));
+                m.log(&format!("models: the server's models can't be used here ({e}); no keys registered"));
             }
             s.stuck = true;
         }
     }
     true
+}
+
+fn after_shape_hook<E>(
+    install: impl FnOnce() -> Result<(), E>,
+    register: impl FnOnce(),
+) -> Result<(), E> {
+    install()?;
+    register();
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn refused_shape_hook_never_starts_key_registration() {
+    let called = std::cell::Cell::new(false);
+    assert_eq!(
+        after_shape_hook(|| Err("shape hook refused"), || called.set(true)),
+        Err("shape hook refused"),
+    );
+    assert!(!called.get());
+    assert_eq!(
+        after_shape_hook(|| Ok::<(), &str>(()), || called.set(true)),
+        Ok(()),
+    );
+    assert!(called.get());
 }
 
 /// A resource started: take its declared model files (path, text), if any. At most
@@ -1133,7 +1260,7 @@ mod sent_tests {
     }
     #[test]
     fn a_shared_part_goes_by_name_whatever_order_the_work_ends_in() {
-        let parts = || super::sent(&data()).unwrap().into_iter().map(|(p, st)| { let plan = super::grow::plan(&p); (p, st, plan) }).collect::<Vec<_>>();
+        let parts = || super::sent(&data()).unwrap().0.into_iter().map(|(p, st)| { let plan = super::grow::plan(&p); (p, st, plan, None) }).collect::<Vec<_>>();
         let order = |first: &str, second: &str| {
             let mut served = Vec::new();
             super::place(&mut served, first.to_owned(), parts());
@@ -1244,8 +1371,14 @@ mod sent_tests {
 
     #[test]
     fn server_files_meet_the_loader_rules() {
-        let parts = super::sent(&data()).unwrap();
-        assert_eq!(parts.len(), 1);
+        let (parts, own) = super::sent(&data()).unwrap();
+        assert_eq!((parts.len(), own), (1, None));
+        let keyed = data().replacen("\"version\":1,", "\"version\":1,\"key\":\"0x5a5a000000000001\",\"like\":\"0x441b6c555b268ee6\",", 1);
+        assert_eq!(super::sent(&keyed).unwrap().1, Some((0x5a5a_0000_0000_0001, 0x441b_6c55_5b26_8ee6)));
+        for half in ["\"key\":\"0x5a5a000000000001\",", "\"like\":\"0x441b6c555b268ee6\","] {
+            assert!(super::sent(&keyed.replacen(half, "", 1)).is_err(), "{half}");
+        }
+        assert!(super::sent(&keyed.replacen("0x5a5a000000000001", "0xzz", 1)).is_err());
         assert_eq!(parts[0].0.corners[2].position, [0., 1., 2.]);
         for (from, to) in [("[0,1,2,0,0,1]", "[0,1,3000,0,0,1]"), ("[[0,1,2]]", "[[0,1,5]]"), ("\"version\":1", "\"version\":2"), (SHA, "x")] {
             assert!(super::sent(&data().replacen(from, to, 1)).is_err(), "{to}");

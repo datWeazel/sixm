@@ -320,7 +320,18 @@ static GROWS: AtomicBool = AtomicBool::new(false);
 
 /// Is shown every buffer, on the same terms.
 pub(super) trait See: Send + Sync {
-    fn saw(&self, bytes: &[u8]);
+    /// A block as it loads, and its corner buffer.
+    fn saw(&self, bytes: &[u8], buffer: usize);
+}
+
+/// Where a corner block's part keeps its table and planes, read only: (before, after the
+/// buffer, whether it is a measured place [`locate`] takes). For the watch: what a census
+/// records per donor.
+pub(super) fn place_of(buffer: usize, stock: u32) -> Option<(usize, usize, bool)> {
+    match locate(buffer, stock) {
+        Some((table, planes, _)) => Some((buffer - planes, table - buffer, true)),
+        None => note_place(buffer, stock).map(|(b, a)| (b, a, false)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -491,9 +502,22 @@ struct Region {
 /// Whether all `len` bytes at `at` are the title's own heap memory that may be written: committed,
 /// private, writable, no guard page. Never code, an image or a mapping.
 pub(super) fn writable(at: usize, len: usize) -> bool {
+    writable_where(at, len, false)
+}
+
+/// [`writable`], or the title image's own data: read-write, never code.
+pub(super) fn writable_data(at: usize, len: usize) -> bool {
+    writable_where(at, len, true)
+}
+
+fn writable_where(at: usize, len: usize, data: bool) -> bool {
     const COMMIT: u32 = 0x1000;
     const PRIVATE: u32 = 0x20000;
+    const IMAGE: u32 = 0x100_0000;
+    // Other runners keep the title's memory in mapped views (sections), not private pages.
+    const MAPPED: u32 = 0x40000;
     const WRITE: u32 = 0x04 | 0x08 | 0x40 | 0x80;
+    const DATA_WRITE: u32 = 0x04 | 0x08;
     const GUARD_OR_NONE: u32 = 0x100 | 0x01;
     let Some(end) = at.checked_add(len) else { return false };
     let mut here = at;
@@ -503,7 +527,12 @@ pub(super) fn writable(at: usize, len: usize) -> bool {
         if unsafe { VirtualQuery(here as *const u8, &mut r, size_of::<Region>()) } == 0 {
             return false;
         }
-        if r.state != COMMIT || r.kind != PRIVATE || r.protect & WRITE == 0 || r.protect & GUARD_OR_NONE != 0 {
+        let fits = if data {
+            ((r.kind == PRIVATE || r.kind == MAPPED) && r.protect & WRITE != 0) || (r.kind == IMAGE && r.protect & DATA_WRITE != 0)
+        } else {
+            (r.kind == PRIVATE || r.kind == MAPPED) && r.protect & WRITE != 0
+        };
+        if r.state != COMMIT || !fits || r.protect & GUARD_OR_NONE != 0 {
             return false;
         }
         let Some(next) = r.base.checked_add(r.region_size).filter(|&n| n > here) else { return false };
@@ -1001,7 +1030,7 @@ fn one(buffer: usize, init: usize) -> usize {
         // SAFETY: the buffer's memory, all of it there by the look above.
         let stock = unsafe { std::slice::from_raw_parts(memory as *const u8, len) };
         if let Some(see) = &work.see {
-            see.saw(stock);
+            see.saw(stock, buffer);
         }
         find.map_or(Found::No, |f| f.find(stock, can_write, &At(buffer)))
     };
@@ -1089,7 +1118,7 @@ mod tests {
     }
     struct Sizes(AtomicUsize);
     impl See for Sizes {
-        fn saw(&self, bytes: &[u8]) {
+        fn saw(&self, bytes: &[u8], _: usize) {
             self.0.fetch_add(bytes.len(), Ordering::SeqCst);
         }
     }

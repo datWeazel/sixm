@@ -486,6 +486,9 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
         None => 0,
     });
     give!("GetEntityCoords", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.coords(e))));
+    // The layer's own, never a script's: where an entity is, or nil when the
+    // game didn't answer, so a failed read is never taken for the origin.
+    give!("_coords", |g, e: Value| g.entity(&e).and_then(|e| g.coords(e)).map(|v| vec![v.x, v.y, v.z]));
     give!("GetEntityHeading", |g, e: Value| g.entity(&e).and_then(|e| g.of(n::GET_ENTITY_HEADING, e)).map_or(0.0, |r| r.float().to_degrees().rem_euclid(360.0)));
     give!("GetEntityRotation", |g, (e, _): (Value, Value)| three(g.entity(&e).and_then(|e| g.rotation(e))));
     // The camera: where it is and which way it looks, `(0, 0, 0)` and 0 before the game answers.
@@ -609,6 +612,17 @@ fn add(g: &Rc<Game>, vm: &Vm, t: &Table, me: Rc<dyn Fn() -> Option<u32>>) -> mlu
     give!("GetVehicleNumberPlateTextIndex", |_g, _e: Value| 0);
     give!("IsVehiclePreviouslyOwnedByPlayer", |_g, _e: Value| false);
     give!("IsPauseMenuActive", |_g, (): ()| crate::map_visibility::open());
+    // The game's time of day, as the player sees it (the server's clock once
+    // a server sets it).
+    for (name, native) in [
+        ("GetClockHours", n::GET_CLOCK_HOURS),
+        ("GetClockMinutes", n::GET_CLOCK_MINUTES),
+        ("GetClockSeconds", n::GET_CLOCK_SECONDS),
+        ("GetClockDayOfWeek", n::GET_CLOCK_DAY_OF_WEEK),
+    ] {
+        let g = g.clone();
+        t.raw_set(name, lua.create_function(move |_, ()| Ok(g.ask(native, &Args::new()).map_or(0, |r| r.int())))?)?;
+    }
     give!("_vehicles", |g, (): ()| g.all(pool::vehicles()));
     give!("_peds", |g, (): ()| g.all(pool::peds()));
     give!("_objects", |_g, (): ()| Vec::<u32>::new());
@@ -725,6 +739,24 @@ mod tests {
             low,
             high: 0x7a_0001,
         }
+    }
+
+    /// FiveM's clock reads are the game's own clock.
+    #[test]
+    fn the_clock_is_the_games() {
+        use crate::vehicle_lights::tests::fake_host;
+        let m = fake_host::test_mod();
+        fake_host::answer(n::GET_CLOCK_HOURS, 21);
+        fake_host::answer(n::GET_CLOCK_MINUTES, 45);
+        fake_host::answer(n::GET_CLOCK_SECONDS, 7);
+        fake_host::answer(n::GET_CLOCK_DAY_OF_WEEK, 3);
+        let vm = Vm::new("clock", sixm_script::Limits::CLIENT, |_| {}).unwrap();
+        let t = vm.lua().create_table().unwrap();
+        let g = Rc::new(Game { m, handles: RefCell::default(), said: RefCell::default(), blips: RefCell::default() });
+        add(&g, &vm, &t, Rc::new(|| None)).unwrap();
+        vm.lua().globals().set("game", t).unwrap();
+        let said = vm.eval("return {game.GetClockHours(), game.GetClockMinutes(), game.GetClockSeconds(), game.GetClockDayOfWeek()}").unwrap();
+        assert_eq!(said, serde_json::json!([21, 45, 7, 3]));
     }
 
     #[test]

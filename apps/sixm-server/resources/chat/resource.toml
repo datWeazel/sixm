@@ -1,7 +1,7 @@
 # sixm's default chat: the chat box in the game (client.luau) and who hears
 # what (server.luau). Change it, or replace it with your own resource.
 description = "Text chat: everyone, near, whispers, /me"
-version = "1.6"
+version = "1.7"
 ui_page = "ui/index.html"
 files = ["ui/index.html", "ui/menu.css", "ui/chat.css", "ui/chat.js"]
 server_scripts = ["server.luau"]

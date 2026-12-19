@@ -294,6 +294,8 @@ pub(crate) struct Mark {
     pub(crate) label: String,
     /// The sprite the script asked for, in place of the kind's own.
     pub(crate) icon: Option<u32>,
+    /// Resource registration, resolved before drawing. Never a native hash.
+    pub(crate) custom_icon: Option<u64>,
     /// The style that gives the icon its colour ([`PIN_COLOURS`],
     /// [`ICON_COLOURS`]).
     tint: Option<u32>,
@@ -321,7 +323,7 @@ impl Mark {
         if self.kind.beam() {
             return Err(format!("a next or finish mark is the game's own checkpoint: it takes no {field}"));
         }
-        if self.icon.is_none() {
+        if self.icon.is_none() && self.custom_icon.is_none() {
             return Err(format!("a mark's {field} needs an icon"));
         }
         let Some((_, tint)) = colours.iter().find(|(n, _)| *n == name) else {
@@ -370,8 +372,15 @@ pub(crate) fn mark(
     let kind = Kind::parse(kind).ok_or_else(|| {
         format!("unknown race mark kind {kind:?}: use next, after, finish, grid, start, organizer or place")
     })?;
-    let icon = icon_name.map(icon).transpose()?;
-    if icon.is_some() && kind.beam() {
+    let (icon, custom_icon) = match icon_name.and_then(|s| s.strip_prefix("map-icon:")) {
+        Some(id) => {
+            let id = id.parse::<u64>().ok().filter(|id| *id != 0)
+                .ok_or("invalid map icon handle")?;
+            (None, Some(id))
+        }
+        None => (icon_name.map(icon).transpose()?, None),
+    };
+    if (icon.is_some() || custom_icon.is_some()) && kind.beam() {
         return Err("a next or finish mark is the game's own checkpoint: it takes no icon".to_owned());
     }
     let label = crate::playerblips::label_text(label.unwrap_or(match kind {
@@ -382,7 +391,7 @@ pub(crate) fn mark(
         Kind::Organizer => "Race organizer",
         Kind::Place => "Place",
     }));
-    Ok(Mark { pos, kind, label, icon, tint: None })
+    Ok(Mark { pos, kind, label, icon, custom_icon, tint: None })
 }
 
 /// `race.marks(list)`: a list of `{x, y, z, kind, label?, icon?,

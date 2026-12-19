@@ -605,13 +605,34 @@ pub fn request(owner: &str, dict: &str, clip: &str, how: How) -> Result<(), &'st
 
 /// `anim.stop([blend])` from `owner`: only what it asked is stopped.
 pub fn request_stop(owner: &str, blend: f32) -> bool {
-    let mut own = own_play();
+    stop_where(&mut own_play(), owner, blend, None)
+}
+
+/// `anim.stop(blend, dict, clip)` from `owner`: only that clip of its own,
+/// asked for (dropped before it plays) or running (stopped). False for a
+/// name `anim.play` would refuse.
+pub fn request_stop_named(owner: &str, blend: f32, dict: &str, clip: &str) -> bool {
+    let (Some(dict), Some(clip)) = (resource_name_hash(dict), resource_name_hash(clip)) else {
+        return false;
+    };
+    stop_where(&mut own_play(), owner, blend, Some((dict, clip)))
+}
+
+/// Stops `owner`'s clip, asked or running, or only the one that is `named`.
+fn stop_where(own: &mut Own, owner: &str, blend: f32, named: Option<(u32, u32)>) -> bool {
     let mine = |o: &Option<String>| o.as_deref() == Some(owner);
-    let pending = own.pending.as_ref().is_some_and(|p| mine(&p.owner));
+    let is = |dict: u32, clip: u32| named.is_none_or(|n| n == (dict, clip));
+    let pending = own
+        .pending
+        .as_ref()
+        .is_some_and(|p| mine(&p.owner) && is(p.dict, p.clip));
     if pending {
         own.pending = None;
     }
-    let running = own.current.as_ref().is_some_and(|c| mine(&c.owner));
+    let running = own
+        .current
+        .as_ref()
+        .is_some_and(|c| mine(&c.owner) && is(c.dict, c.clip));
     if running {
         own.stop = Some(if blend.is_finite() {
             blend.clamp(0., 10.)
@@ -628,6 +649,30 @@ pub fn playing_for(owner: &str) -> bool {
     let mine = |o: &Option<String>| o.as_deref() == Some(owner);
     own.pending.as_ref().is_some_and(|p| mine(&p.owner))
         || (own.playing && own.current.as_ref().is_some_and(|c| mine(&c.owner)))
+}
+
+/// `anim.is(dict, clip)` for `owner`: `"playing"` when that clip of its own
+/// runs on our ped as the game says, `"asked"` while it waits to start,
+/// else none (also for a name `anim.play` would refuse).
+pub fn is_for(owner: &str, dict: &str, clip: &str) -> Option<&'static str> {
+    let named = (resource_name_hash(dict)?, resource_name_hash(clip)?);
+    which(&own_play(), owner, named)
+}
+
+fn which(own: &Own, owner: &str, named: (u32, u32)) -> Option<&'static str> {
+    let mine = |o: &Option<String>| o.as_deref() == Some(owner);
+    if own.playing
+        && own
+            .current
+            .as_ref()
+            .is_some_and(|c| mine(&c.owner) && (c.dict, c.clip) == named && own.stop.is_none())
+    {
+        return Some("playing");
+    }
+    own.pending
+        .as_ref()
+        .is_some_and(|p| mine(&p.owner) && (p.dict, p.clip) == named)
+        .then_some("asked")
 }
 
 /// A resource stops: what it played on our ped ends with it.
@@ -1135,6 +1180,35 @@ mod tests {
             let late = t + Duration::from_millis(LOAD_WITHIN_MS as u64 + 1);
             assert!(tick(&mut own, Some(ONE), true, false, late).is_empty());
             assert!(own.pending.is_none() && own.current.is_none());
+        }
+
+        /// A loop plays while its replacement's dictionary never loads: each
+        /// is asked about and stopped by its own names.
+        #[test]
+        fn a_clip_is_told_from_the_one_waiting_to_replace_it() {
+            let t = Instant::now();
+            let mut own = Own::new();
+            own.current = Some(running(0xA, ONE, t, false));
+            own.pending = Some(asked(0xB, t));
+            assert!(tick(&mut own, Some(ONE), false, false, t).contains(&Act::Load(0xB)));
+            assert_eq!(which(&own, "r", (0xA, 2)), Some("playing"));
+            assert_eq!(which(&own, "r", (0xB, 2)), Some("asked"));
+            assert_eq!(which(&own, "other", (0xA, 2)), None, "another resource's clip");
+            // Stopping the one that never came leaves the loop playing.
+            assert!(stop_where(&mut own, "r", 1., Some((0xB, 2))));
+            assert!(own.pending.is_none() && own.stop.is_none());
+            assert_eq!(which(&own, "r", (0xA, 2)), Some("playing"));
+            assert!(!stop_where(&mut own, "r", 1., Some((0xC, 2))), "a clip that is neither");
+            // Asked again, it never loads and goes: the loop still plays.
+            own.pending = Some(asked(0xB, t));
+            let late = t + Duration::from_millis(LOAD_WITHIN_MS as u64 + 1);
+            tick(&mut own, Some(ONE), false, false, late);
+            assert_eq!(which(&own, "r", (0xB, 2)), None);
+            assert_eq!(which(&own, "r", (0xA, 2)), Some("playing"));
+            // Stopping the loop by its names: no longer playing from that call.
+            assert!(stop_where(&mut own, "r", 0.5, Some((0xA, 2))));
+            assert_eq!(own.stop, Some(0.5));
+            assert_eq!(which(&own, "r", (0xA, 2)), None);
         }
 
         #[test]

@@ -11,6 +11,18 @@ use serde::{Deserialize, Serialize};
 
 /// The protocol's version; a server refuses clients of another.
 pub const VERSION: u32 = 11;
+/// The most carried weapons a player's list holds ([`ClientMsg::Carried`]).
+pub const MOST_CARRIED: usize = 32;
+
+/// A carried-weapons list as it is kept and passed on: at most
+/// [`MOST_CARRIED`], no zeros, sorted, each once.
+pub fn carried_list(mut weapons: Vec<u32>) -> Vec<u32> {
+    weapons.retain(|w| *w != 0);
+    weapons.sort_unstable();
+    weapons.dedup();
+    weapons.truncate(MOST_CARRIED);
+    weapons
+}
 /// This version's ALPN; the handshake offers the older ones too (`tls`), so
 /// a mismatch is refused with a reason, not a failed handshake.
 pub const ALPN: &[u8] = b"sixm/9";
@@ -992,6 +1004,9 @@ pub enum ClientMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         variants: Option<LookVariants>,
     },
+    /// The weapons our player carries now, stowed or in hand (32-bit
+    /// hashes), sent when it changes. Only with [`crate::world::CARRIED_WEAPONS`].
+    Carried { weapons: Vec<u32> },
     /// We died, killed by player `killer` if one was.
     Died { killer: Option<u32>, weapon: u64 },
     Respawned,
@@ -1128,6 +1143,9 @@ pub enum ServerMsg {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         variants: Option<LookVariants>,
     },
+    /// The weapons player `from` carries ([`ClientMsg::Carried`]). Only with
+    /// [`crate::world::CARRIED_WEAPONS`].
+    Carried { from: u32, weapons: Vec<u32> },
     /// Player `id` died, killed by `killer` if a player did it.
     Died { id: u32, killer: Option<u32>, weapon: u64 },
     Respawned { id: u32 },

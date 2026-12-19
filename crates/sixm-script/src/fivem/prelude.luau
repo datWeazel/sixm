@@ -375,6 +375,7 @@ function RegisterNetEvent(name, f)
     return nil
 end
 RegisterServerEvent = RegisterNetEvent
+RegisterClientEvent = RegisterNetEvent
 
 -- FiveM's chat, as sixm's chat box shows it.
 local function chat_line(name, ...)
@@ -469,17 +470,64 @@ function ExecuteCommand(line) sixm_execute(line) end
 
 -- resource facts and what a resource keeps --------------------------------
 
+local MAIN_CO = {}
+local self_invoking = setmetatable({}, { __mode = "k" })
+local function push_self_invoking()
+    local key = running() or MAIN_CO
+    local frames = self_invoking[key]
+    if not frames then
+        frames = {}
+        self_invoking[key] = frames
+    end
+    local _, depth = host.invoking()
+    table.insert(frames, depth)
+    return key, frames
+end
+local function finish_self_export(key, frames, ok, ...)
+    table.remove(frames)
+    if #frames == 0 then self_invoking[key] = nil end
+    if not ok then error((...), 2) end
+    return ...
+end
 function GetCurrentResourceName() return me_name end
-function GetInvokingResource() return me_name end
+function GetInvokingResource()
+    local inv, depth = host.invoking()
+    local frames = self_invoking[running() or MAIN_CO]
+    local top = frames and frames[#frames]
+    if top ~= nil and top >= depth then return me_name end
+    return inv
+end
+local function nonneg_int(v)
+    local n = tonumber(v)
+    return if n and n >= 0 and n % 1 == 0 and n <= 0x7fffffff then n else nil
+end
+function GetNumResources() return host.resource_count() end
+function GetResourceByFindIndex(i)
+    local n = nonneg_int(i)
+    return if n then host.resource_by_index(n) else nil
+end
 function GetResourceMetadata(res, key, i)
-    local list = res == me_name and host.meta[key]
-    return if list then list[(i or 0) + 1] else nil
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return nil end
+    local idx = if i == nil then 0 else nonneg_int(i)
+    if not idx then return nil end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then list[idx + 1] else nil
+    end
+    return host.resource_meta(res, key, idx)
 end
 function GetNumResourceMetadata(res, key)
-    local list = res == me_name and host.meta[key]
-    return if list then #list else 0
+    if raw_type(res) ~= "string" or raw_type(key) ~= "string" then return 0 end
+    if res == me_name then
+        local list = host.meta[key]
+        return if list then #list else 0
+    end
+    return host.resource_meta_count(res, key)
 end
-function GetResourceState(res) return if res == me_name then "started" else "missing" end
+function GetResourceState(res)
+    if res == me_name then return "started" end
+    return host.resource_state(tostring(res))
+end
 function GetResourcePath(res) return res end
 function LoadResourceFile(res, path)
     if res ~= me_name then return nil end
@@ -545,6 +593,19 @@ end
 function SetConvar() end
 function SetConvarReplicated() end
 function GetGameTimer() return math.floor(sixm_now() * 1000) end
+function GetCloudTimeAsInt() return os.time() end
+function GetPosixTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetUtcTime()
+    local t = os.date("!*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
+function GetLocalTime()
+    local t = os.date("*t")
+    return t.year, t.month, t.day, t.hour, t.min, t.sec
+end
 function IsDuplicityVersion() return SIDE_SERVER end
 function GetGameName() return "sixm" end
 
@@ -658,7 +719,8 @@ exports = setmetatable({}, {
                     if res == me_name then
                         local f = own_export(name)
                         if not f then error(`no export {name} in resource {res}`, 2) end
-                        return f(...)
+                        local key, frames = push_self_invoking()
+                        return finish_self_export(key, frames, pcall(f, ...))
                     end
                     return host.call(res, name, ...)
                 end
@@ -688,7 +750,8 @@ end
 -- shared one until that resource sets the key replicated: other resources'
 -- sets don't reach it. Values, handlers' included, are copies, and a
 -- player's are forgotten when they leave.
--- `GlobalState` and entities' bags are not here yet.
+-- `GlobalState` is the same, on player 0: the server's own data, which no
+-- player has. Entities' bags are not here yet.
 do
     local sixm_data, own = player_data, me
     local handlers, cookie, kept, said = {}, 0, {}, false
@@ -712,6 +775,8 @@ do
         return cookie
     end
     function RemoveStateBagChangeHandler(c) handlers[c] = nil end
+
+    local function bag_name(id) return if id == 0 then "global" else `player:{id}` end
 
     local function read(id, key)
         if id == nil then return nil end
@@ -737,7 +802,7 @@ do
             kept[id] = kept[id] or {}
             kept[id][key] = value
         end
-        changed(`player:{id}`, key, value, replicated)
+        changed(bag_name(id), key, value, replicated)
     end
     local function bag(id)
         return setmetatable({}, {
@@ -753,6 +818,8 @@ do
     local players = {}
     function Player(id)
         local n = player_id(id)
+        -- 0 is the server's own data (`GlobalState`), never a player's.
+        if n == 0 then n = nil end
         local p = n and players[n]
         if not p then
             p = { state = bag(n) }
@@ -765,9 +832,12 @@ do
         return if n then tonumber(n) else 0
     end
     function GetStateBagValue(name, key)
-        local n = raw_type(name) == "string" and name:match("^player:(%d+)$")
-        return if n then read(tonumber(n), key) else nil
+        if name == "global" then return read(0, key) end
+        local n = raw_type(name) == "string" and tonumber(name:match("^player:(%d+)$"))
+        return if n and n ~= 0 then read(n, key) else nil
     end
+    -- The server's own data: every game reads it, the server's scripts set it.
+    GlobalState = bag(0)
 
     -- The game's own player.
     LocalPlayer = if SIDE_SERVER then nil else setmetatable({}, {
@@ -782,7 +852,7 @@ do
     if not SIDE_SERVER and sixm_data then
         sixm_on("player_data", function(id, key, value)
             if kept[id] then kept[id][key] = nil end
-            changed(`player:{id}`, key, revive(value), true)
+            changed(bag_name(id), key, revive(value), true)
         end)
     end
     -- A player who leaves takes their values and their bag with them. In a
@@ -807,7 +877,12 @@ if SIDE_SERVER then
         local p = sixm_players()[i + 1]
         return if p then tostring(p.id) else nil
     end
+    -- Players joining, not in yet (`playerConnecting`), by the `source` they
+    -- have until then: as FiveM's, above 0xFFFF.
+    local JOINING, joining = 0x10000, {}
     local function who(id)
+        local j = joining[tonumber(id) or -1]
+        if j then return j.p end
         local n = player_id(id)
         return if n then sixm_player(n) else nil
     end
@@ -818,7 +893,8 @@ if SIDE_SERVER then
     function GetPlayerIdentifiers(id)
         local p = who(id)
         if not p then return {} end
-        local out = { "license:" .. p.key }
+        -- A guest who is joining has no proven key yet.
+        local out = if p.key then { "license:" .. p.key } else {}
         -- A player signed in with Fluxer also has their account id, as `player(id).fluxer.id`
         -- gives it: the form `ban` takes. Only digits, as there.
         local account = p.fluxer
@@ -915,11 +991,87 @@ if SIDE_SERVER then
     function SetGameType() end
     function SetMapName() end
 
-    sixm_on("player_joined", function(p) run("playerJoining", p.id, tostring(p.id)) end)
+    -- FiveM's `playerConnecting(name, setKickReason, deferrals)`, from sixm's
+    -- `player_connecting`: CancelEvent, or `deferrals.done(why)`, refuses them.
+    -- Each handler has its own deferrals: the join waits for every handler
+    -- that deferred, and any one's refusal refuses it.
+    local sixm_connecting = connecting
+    if sixm_connecting then
+        sixm_on("player_connecting", function(c)
+            local list = handlers.playerConnecting
+            if not list then return end
+            local src = JOINING + c.join
+            local p = { name = c.name, key = c.key, fluxer = if c.fluxer then { id = c.fluxer } else nil }
+            -- Kept until the attempt ends (`player_joined` or
+            -- `player_connecting_failed`): `source` stays theirs meanwhile.
+            joining[src] = { p = p }
+            local reason, held, over, refused = nil, false, false, nil
+            -- Handlers deferred and not done yet; `starting` while they are
+            -- being called, so one's early `done` can't let the join go.
+            local waiting, starting = 0, true
+            local function finish(why)
+                if over then return end
+                if why then
+                    over = true
+                    if held then sixm_connecting.done(c, why) else refused = why end
+                elseif waiting == 0 and not starting then
+                    over = true
+                    if held then sixm_connecting.done(c) end
+                end
+            end
+            local outer = cancelled
+            cancelled = false
+            for _, entry in table.clone(list) do
+                local deferred, finished = false, false
+                local deferrals = {}
+                function deferrals.defer()
+                    if deferred or finished or over then return end
+                    deferred, waiting = true, waiting + 1
+                    if not held then held = sixm_connecting.hold(c) end
+                end
+                -- The joining game shows no words or cards from the server yet.
+                function deferrals.update() end
+                function deferrals.presentCard() end
+                function deferrals.handover() end
+                function deferrals.done(why)
+                    if finished then return end
+                    finished = true
+                    if deferred then waiting -= 1 end
+                    why = if why ~= nil and why ~= false then tostring(why) else nil
+                    if why or deferred then finish(why) end
+                end
+                spawn("playerConnecting", src, entry.f, c.name, function(r) reason = tostring(r) end, deferrals)
+            end
+            starting = false
+            local cancel = cancelled
+            cancelled = outer
+            if cancel then finish(reason or "Connection rejected") end
+            finish(nil)
+            if refused then return false, refused end
+            return nil
+        end)
+        sixm_on("player_connecting_failed", function(n)
+            joining[JOINING + (tonumber(n) or 0)] = nil
+        end)
+    end
+    sixm_on("player_joined", function(p)
+        -- `oldID` is the `source` they had while joining.
+        local old = if p.join then JOINING + p.join else p.id
+        joining[old] = nil
+        run("playerJoining", p.id, tostring(old))
+    end)
     -- Why they went, in the words FiveM's scripts look for.
     local DROPPED = { quit = "Exiting", crashed = "Game crashed", timeout = "Timed out", kicked = "Kicked",
         stopped = "Server shutting down" }
     sixm_on("player_left", function(p, why) run("playerDropped", p.id, DROPPED[why] or "Disconnected") end)
+    -- FiveM's `chatMessage` (source, author, text): a line said to everyone,
+    -- as the chat resource tells once it has let it through. The line is
+    -- already shown, so CancelEvent can't hold it back.
+    sixm_on("chat:said", function(src, kind, text)
+        if kind ~= "say" then return end
+        local p = who(src)
+        run("chatMessage", src, src, if p then p.name else "", text)
+    end)
     -- baseevents' deaths, which FiveM's own scripts send to the server.
     sixm_on("player_died", function(p, death)
         local killer = death and tonumber(death.killer)
@@ -1094,17 +1246,17 @@ do
         return nil, nil
     end
     local function is_dead() return life() == "dead" end
-    -- Alive, and for a point there: coordinates read from that same ped,
-    -- finite, within 5 m. The ped exists before and after the read, so its
-    -- zeros are a real place (a failed read can only come from no ped).
+    -- Alive, and for a point there: coordinates read from that same ped with
+    -- the layer's own `_coords`, which gives nil when the game didn't answer
+    -- (the scripts' GetEntityCoords gives zeros then), finite, within 5 m.
     local function alive_at(at)
         local state, ped = life()
         if state ~= "alive" then return false end
         if not at then return true end
         local g = host.game
-        if not g.GetEntityCoords then return false end
-        local x, y, z = g.GetEntityCoords(ped)
-        x, y, z = tonumber(x), tonumber(y), tonumber(z)
+        local read = g._coords and g._coords(ped)
+        if raw_type(read) ~= "table" then return false end
+        local x, y, z = tonumber(read[1]), tonumber(read[2]), tonumber(read[3])
         if not (x and y and z) or x ~= x or y ~= y or z ~= z then return false end
         if g.DoesEntityExist(ped) ~= true then return false end
         local dx, dy, dz = x - at.x, y - at.y, z - at.z
@@ -1389,6 +1541,12 @@ for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "G
         end
     end
 end
+if game.IsEntityDead then
+    function IsPedDeadOrDying(ped) return game.IsEntityDead(ped) end
+    if game.PlayerPedId then
+        function IsPlayerDead(player) return if player == PlayerId() then game.IsEntityDead(game.PlayerPedId()) else false end
+    end
+end
 if game.GetModelDimensions then
     function GetModelDimensions(model)
         local a, b, c, x, y, z = game.GetModelDimensions(model)
@@ -1432,7 +1590,11 @@ FindFirstObject, FindNextObject, EndFindObject = walk("CObject")
 -- move what its game doesn't own; it is said once in the console.
 do
     local sixm_teleport, sixm_seat, sixm_weapon, sixm_ammo, sixm_health = teleport, seat, weapon, ammo, health
+    local sixm_car = car
+    local sixm_ped = if raw_type(ped) == "table" then ped else nil
+    local own_player = PlayerId
     local player_ped, to_net = game.PlayerPedId, game.VehToNet
+    local ped_in, in_seat = game.GetVehiclePedIsIn, game.GetPedInVehicleSeat
     local said = {}
     local function only_mine(what)
         if said[what] then return end
@@ -1468,6 +1630,33 @@ do
         end
     end
 
+    if sixm_ped then
+        -- Held still, kept from harm and turned: sixm's own holds,
+        -- given back when the resource stops.
+        local function on(v) return v == true or v == 1 end
+        if sixm_ped.set then
+            function FreezeEntityPosition(ped, frozen)
+                if mine(ped, "FreezeEntityPosition") then sixm_ped.set({ frozen = on(frozen) }) end
+            end
+            function SetEntityInvincible(ped, yes)
+                if mine(ped, "SetEntityInvincible") then sixm_ped.set({ invincible = on(yes) }) end
+            end
+            function SetPlayerInvincible(player, yes)
+                if player == -1 or player == own_player() then
+                    sixm_ped.set({ invincible = on(yes) })
+                else
+                    only_mine("SetPlayerInvincible")
+                end
+            end
+        end
+        if sixm_ped.face then
+            function SetEntityHeading(ped, heading)
+                local h = tonumber(heading)
+                if h and mine(ped, "SetEntityHeading") then sixm_ped.face(h % 360) end
+            end
+        end
+    end
+
     -- Seats: only a car the server shares can be sat in this way. FiveM's -2
     -- is any free seat.
     if sixm_seat and to_net then
@@ -1490,6 +1679,42 @@ do
         local function leave(what, ped) if mine(ped, what) then sixm_seat.leave() end end
         function TaskLeaveVehicle(ped) leave("TaskLeaveVehicle", ped) end
         function TaskLeaveAnyVehicle(ped) leave("TaskLeaveAnyVehicle", ped) end
+    end
+
+    -- The car the player is in, and the one they drive: sixm's car functions
+    -- work on that car only. Another is said once in the console.
+    local function in_car(veh, what)
+        if veh ~= nil and veh ~= 0 and player_ped and ped_in and ped_in(player_ped(), false) == veh then return true end
+        if what then
+            local key = what .. " car"
+            if not said[key] then
+                said[key] = true
+                sixm_print(`{what}: sixm does this for the car the player is in only`)
+            end
+        end
+        return false
+    end
+    local function driving(veh, what)
+        return in_car(veh, what) and in_seat ~= nil and in_seat(veh, -1) == player_ped()
+    end
+    if sixm_car and sixm_car.engine then
+        -- On or off, held as FiveM's scripts expect: off stays off.
+        function SetVehicleEngineOn(veh, on)
+            if driving(veh, "SetVehicleEngineOn") then sixm_car.engine(on == true or on == 1) end
+        end
+    end
+    if sixm_car and sixm_car.repair then
+        function SetVehicleFixed(veh)
+            if driving(veh, "SetVehicleFixed") then sixm_car.repair() end
+        end
+        function SetVehicleDeformationFixed(veh) SetVehicleFixed(veh) end
+    end
+    if sixm_car and sixm_car.health then
+        -- 0 to 1000 as on FiveM; a car the player isn't in reads whole.
+        function GetVehicleBodyHealth(veh)
+            local h = if in_car(veh) then sixm_car.health() else nil
+            return if h then h.body * 1000 else 1000.0
+        end
     end
 
     -- Weapons: sixm names one as hex text, FiveM as a number.
@@ -1531,6 +1756,84 @@ do
             sixm_ammo.fill(math.clamp(math.floor(have + (tonumber(n) or 0)), 0, 9999))
         end
     end
+
+    -- Animations on the player's own character, with sixm's anim: the clip
+    -- loads by itself, so a dictionary is always ready. Asked about and
+    -- stopped by its names, as sixm plays it: a clip still loading is not
+    -- the one playing.
+    local sixm_anim = anim
+    if sixm_anim then
+        function RequestAnimDict() end
+        function RemoveAnimDict() end
+        function HasAnimDictLoaded() return true end
+        function DoesAnimDictExist(dict) return raw_type(dict) == "string" and dict ~= "" end
+        -- FiveM's flag 1 loops; without it the clip plays once. A duration
+        -- above 0 is the most it runs. Upper-body (16) and moving (32) clips
+        -- take the whole body here: the player stands while it plays.
+        function TaskPlayAnim(ped, dict, clip, _, _, duration, flag)
+            if not mine(ped, "TaskPlayAnim") then return end
+            local opts = { mode = if bit32.btest(math.floor(tonumber(flag) or 0), 1) then "loop" else "once" }
+            local ms = math.floor(tonumber(duration) or -1)
+            if ms > 0 then opts.duration = math.min(ms, 600000) end
+            -- A name sixm can't take is a clip that doesn't play, as on FiveM.
+            local ok, why = pcall(sixm_anim.play, tostring(dict), tostring(clip), opts)
+            if not ok then sixm_print(`TaskPlayAnim: {why}`) end
+        end
+        local function blend_of(b) return math.clamp(tonumber(b) or 1, 0, 10) end
+        function StopAnimTask(ped, dict, clip, blend)
+            if not mine(ped, "StopAnimTask") then return end
+            if sixm_anim.is then
+                sixm_anim.stop(blend_of(blend), tostring(dict), tostring(clip))
+            end
+        end
+        function ClearPedTasks(ped) if mine(ped, "ClearPedTasks") then sixm_anim.stop(1) end end
+        function ClearPedSecondaryTask(ped) if mine(ped, "ClearPedSecondaryTask") then sixm_anim.stop(1) end end
+        function ClearPedTasksImmediately(ped) if mine(ped, "ClearPedTasksImmediately") then sixm_anim.stop(0) end end
+        function IsEntityPlayingAnim(ped, dict, clip)
+            if not mine(ped, "IsEntityPlayingAnim") or not sixm_anim.is then return false end
+            return sixm_anim.is(tostring(dict), tostring(clip)) == "playing"
+        end
+    end
+
+    -- The screen fading to black and back, with sixm's own cover, answered
+    -- from the cover as it is drawn: one that could not be drawn, or that
+    -- lifted by itself, is not black.
+    local sixm_screen = screen
+    if sixm_screen and sixm_screen.fade and sixm_screen.faded then
+        local said = false
+        local function to(level, ms)
+            ms = math.clamp(math.floor(tonumber(ms) or 0), 0, 10000)
+            if not sixm_screen.fade(level, ms) and level > 0 and not said then
+                said = true
+                sixm_print("DoScreenFadeOut: this game can't draw the cover now, the screen stays as it is")
+            end
+        end
+        function DoScreenFadeOut(ms) to(1, ms) end
+        function DoScreenFadeIn(ms) to(0, ms) end
+        function IsScreenFadedOut() local a = sixm_screen.faded() return a >= 1 end
+        function IsScreenFadedIn() local a = sixm_screen.faded() return a <= 0 end
+        function IsScreenFadingOut() local a, going = sixm_screen.faded() return a < 1 and going > a end
+        function IsScreenFadingIn() local a, going = sixm_screen.faded() return a > 0 and going < a end
+    end
+
+    -- The player's own wanted level, with sixm's wanted.
+    local sixm_wanted = wanted
+    if sixm_wanted then
+        local function me(player) return tonumber(player) == PlayerId() end
+        function GetPlayerWantedLevel(player) return if me(player) then sixm_wanted.get() or 0 else 0 end
+        function SetPlayerWantedLevel(player, level)
+            if me(player) then sixm_wanted.set(math.clamp(math.floor(tonumber(level) or 0), 0, 6)) end
+        end
+        SetPlayerWantedLevelNoDrop = SetPlayerWantedLevel
+        -- sixm sets it at once.
+        function SetPlayerWantedLevelNow() end
+        function ClearPlayerWantedLevel(player) if me(player) then sixm_wanted.clear() end end
+        function SetMaxWantedLevel(level) sixm_wanted.set_max(math.clamp(math.floor(tonumber(level) or 6), 0, 6)) end
+    end
+
+    -- The game's loading screen is sixm's to close: nothing to do.
+    function ShutdownLoadingScreen() end
+    function ShutdownLoadingScreenNui() end
 
     -- The waypoint as FiveM's scripts find it: the first blip of sprite 8.
     local WAYPOINT = 0x7ffffff8
