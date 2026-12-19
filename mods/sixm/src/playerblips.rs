@@ -188,6 +188,10 @@ impl PlayerBlips {
             crate::map_visibility::report()
         )
     }
+    /// The markers in the game: each in the Personal list's companion style.
+    pub(crate) fn shown(&self) -> usize {
+        self.live.len()
+    }
     /// Removes them all, the map up or not: for when no later tick would.
     pub(crate) fn clear(&mut self, m: &Mod) {
         self.drop_all(&mut Native(m, None));

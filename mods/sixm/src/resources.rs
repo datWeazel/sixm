@@ -28,7 +28,7 @@
 //! - `commands()`: the running resources' own commands here (`{name, help,
 //!   usage, details, resource}`), for the chat's suggestions and help;
 //! - `skin.set(hex)`, `skin.reset()`, `skin.current()`, `teleport.to(x, y, z)`: play as another ped, and be yourself
-//!   again; `skin.outfit(look?)` and `skin.outfit_done()`: read what your character wears, and put clothes on it (the
+//!   again; `skin.make(hex, pieces)` and `skin.made()`: be made again in a look made to measure; `skin.outfit(look?)` and `skin.outfit_done()`: read what your character wears, and put clothes on it (the
 //!   ones it had go back when the resource lets go); `teleport.player(who)`: go to a player, as `/tp who` does. A
 //!   resource that registers `tp` gets every `/tp`, the console's too;
 //! - `files.read(path)`: a file the resource sent;
@@ -1556,6 +1556,34 @@ fn look_table(lua: &Lua, look: &crate::outfit::Look) -> mlua::Result<Table> {
     Ok(t)
 }
 
+/// `skin.make(model, pieces)` and `skin.made()`: our own player made again
+/// in a look made to measure, as `peds.place` takes `pieces` (the tailor's
+/// looks, worn from the moment the ped is made), and how that went.
+fn make_calls(vm: &Vm) -> Result<(), String> {
+    vm.function("skin", "make", move |_, (model, pieces): (String, Table)| {
+        let model = u64::from_str_radix(model.trim_start_matches("0x"), 16).map_err(|_| mlua::Error::runtime("not a model hash"))?;
+        let pieces = crate::outfit::made::pieces_of(&pieces).map_err(|e| mlua::Error::runtime(format!("skin.make: {e}")))?;
+        Ok(match crate::skin::make(model, crate::tailor::order(model, pieces)) {
+            Ok(()) => (true, None),
+            Err(why) => (false, Some(why)),
+        })
+    })?;
+    vm.function("skin", "made", move |_, ()| {
+        use crate::skin::Making;
+        Ok(match crate::skin::making() {
+            None => (None, None, None),
+            Some(Making::UnderWay) => (Some("making"), None, None),
+            Some(Making::Made) => (Some("made"), None, None),
+            Some(Making::Failed { why, unknown }) => (
+                Some("failed"),
+                Some(why),
+                (!unknown.is_empty()).then(|| unknown.iter().map(|p| format!("{p:08x}")).collect::<Vec<_>>()),
+            ),
+        })
+    })?;
+    Ok(())
+}
+
 /// `skin.outfit()`, `skin.outfit(look)` and `skin.outfit_done()`: a script
 /// putting clothes on the player's own character. The first reads what the
 /// player wears; the second puts the look on (items are put on, never taken
@@ -2512,14 +2540,18 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             let enabled = s.player_blips && rt.running.contains_key(crate::playerblips::RESOURCE);
             crate::low_fps::span("blips", || rt.player_blips.tick(m, enabled, s.view.as_deref()));
             crate::map_icons::tick(m);
-            let mut race_marks = s.race_marks.clone();
+            let race_on = rt.running.contains_key(crate::race::RESOURCE);
+            let mut race_marks = if race_on { s.race_marks.clone() } else { Vec::new() };
             crate::map_icons::resolve(crate::race::RESOURCE, &mut race_marks);
-            rt.race_marks.tick(m, rt.running.contains_key(crate::race::RESOURCE), &race_marks);
             let mut by_resource = s.map_marks.clone();
             for (owner, marks) in &mut by_resource {
                 crate::map_icons::resolve(owner, marks);
             }
-            let mine = crate::race::merged(&by_resource);
+            let mut mine = crate::race::merged(&by_resource);
+            // One count of the map's Personal list for all who put blips in it.
+            let companions = rt.player_blips.shown() + crate::fivem::companion_blips();
+            crate::race::share_rows(companions, &mut race_marks, &mut mine);
+            rt.race_marks.tick(m, race_on, &race_marks);
             rt.map_marks.tick(m, !mine.is_empty(), &mine);
             rt.map_numbers.tick(m, &s.map_numbers);
             if !std::mem::replace(&mut rt.looks_adopted, true) {
@@ -2527,13 +2559,14 @@ pub fn tick(m: &Mod, client: Option<&Client>, view: Option<std::sync::Arc<View>>
             }
             rt.race_organizers.see(rt.placed_peds.others());
             let placed = || s.placed_peds.values().flatten().chain(&s.race_organizers);
-            crate::tailor::tick(m, |key| placed().any(|w| w.look == Some(key)));
+            crate::tailor::tick(m, |key| placed().any(|w| w.look == Some(key)) || crate::skin::wants_look(key));
 
             rt.markers.step(m, &s.markers);
             crate::script_lights::step(m, s.view.as_deref(), &s.lights);
             rt.race_organizers.tick(m, rt.running.contains_key(crate::race::RESOURCE), &s.race_organizers, s.race_organizer_words.as_deref());
             let running = |owner: &str| rt.running.contains_key(owner);
             rt.placed_peds.tick(m, &rt.race_organizers, &s.placed_peds, &s.placed_clothes, running);
+            crate::skin::people_asking(rt.race_organizers.asking() || rt.placed_peds.asking());
         }
         let looks = rt.placed_peds.looks(crate::outfit::preset_of);
         let states = rt.placed_peds.states();
@@ -4295,6 +4328,7 @@ impl Runtime {
         vm.function("skin", "preset", move |_, ()| {
             Ok(crate::skin::preset(&mm).flatten().map(|key| format!("{key:08x}")))
         })?;
+        make_calls(vm)?;
         vm.function("skin", "reset", move |_, ()| {
             crate::skin::back();
             Ok(())
@@ -6384,6 +6418,34 @@ mod input_tests {
         rt.stop(&m, "outfit-crashy");
         assert!(!crate::outfit::script_wants("outfit-crashy"));
         crate::outfit::script_reset_for_test();
+    }
+
+    #[test]
+    fn skin_make_takes_pieces_as_peds_place_does_and_one_change_at_a_time() {
+        let vm = Vm::new("make-lua", Limits::CLIENT, |_| {}).unwrap();
+        super::make_calls(&vm).unwrap();
+        crate::skin::reset_for_test();
+        vm.load(
+            "make",
+            r#"
+            assert(skin.made() == nil)
+            for _, bad in {{'xyz'}, {}, 'c83bab95', {''}} do
+                assert(not pcall(skin.make, '0c5b4035', bad))
+            end
+            assert(not pcall(skin.make, 'not hex', {'c83bab95'}))
+            assert(skin.made() == nil, "nothing asked")
+            assert(skin.make('0x0c5b4035', {'c83bab95', '5f119040:1e2f0834'}))
+            assert(skin.made() == "making")
+            local ok, why = skin.make('0c5b4035', {'c83bab95'})
+            assert(not ok and why == "changing already")
+            "#,
+        )
+        .unwrap();
+        // The look is kept for it while it is wanted.
+        let pieces = crate::outfit::made::pieces(&["c83bab95".into(), "5f119040:1e2f0834".into()]).unwrap();
+        let key = crate::tailor::order(0x0c5b_4035, pieces);
+        assert!(crate::skin::wants_look(key));
+        crate::skin::reset_for_test();
     }
 
     #[test]

@@ -194,9 +194,21 @@ In the game: `mod sixm site http://127.0.0.1:3000`, `mod sixm servers`, `mod six
 The listings are answered from the function's memory (`app/api/[name]/route.js` serves both
 `/api/servers` and `/api/heartbeat`, so that they share it). Rate limits are per instance. Active listing and per-address
 caps are enforced locally and again at the shared copy. Run the same limits on every instance.
-A request triggers a copy at most once a minute, except that a goodbye copies immediately.
-Each copy uses one EVAL with HGETALL and batched changes (internal commands also count).
-Goodbyes stay for ten minutes. The hash holds at most MAX_SERVERS plus the larger of 2000 or
+An instance copies to and from the database at most every 150 seconds (`SYNC_EVERY_MS`), on
+the first request after that; one with no requests doesn't copy. A goodbye copies at once, but
+an instance forces at most one such copy a minute (`GOODBYE_EVERY_MS`); other goodbyes wait for
+the next regular copy. Each copy uses one EVAL with HGETALL and batched changes (internal
+commands also count). This keeps about 20 instances inside the free plan's 500,000 commands a
+month; at once a minute they used it up.
+
+The price is a staler list. A new server or a goodbye reaches the other instances up to 300
+seconds later (its instance copies, then each other instance reads), and a player count can lag
+that long too. A server stays listed for 540 seconds after its last heartbeat (`KEEP_FOR`). That
+is long enough that one lost heartbeat never hides a live server: the next one comes 180
+seconds after the last (plus up to 60 seconds late), then takes up to 300 seconds to reach every
+instance. A server that stops without a goodbye (a crash) stays on the list for up to nine
+minutes. Goodbyes stay for ten minutes, longer than any listing, so a stale instance can't bring
+a server back. The hash holds at most MAX_SERVERS plus the larger of 2000 or
 MAX_SERVERS records, including goodbyes; at capacity, new keys wait for expiry.
 
 With MongoDB Atlas (`MONGODB_URI`) the same copy runs every 10 seconds instead (`lib/mongo.js`):

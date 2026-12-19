@@ -419,7 +419,22 @@ pub(crate) fn refused(m: &Mod, request: u64) {
     }
 }
 
+/// `ped` came in one of our looks, and the one who asked for it doesn't want
+/// it any more: it is taken away as one that came late is, again until the
+/// game says it is gone, and its look is held till then ([`Shop::retire`]).
+pub(crate) fn take_away(ped: Guid) {
+    if let Some(shop) = shop().as_mut() {
+        shop.take_away(ped);
+    }
+}
+
 impl Shop {
+    fn take_away(&mut self, ped: Guid) {
+        if !self.retiring.iter().any(|r| r.ped == ped) {
+            self.retiring.push(Retiring { ped, tries: 0, next: Instant::now() });
+        }
+    }
+
     /// The name of the look of this request, while it is the one in flight.
     fn asked(&self, request: u64) -> Option<[u32; 2]> {
         self.asking.filter(|_| request == self.requests)
@@ -1126,6 +1141,27 @@ mod tests {
         assert_eq!(shop.full(5, here), None);
         shop.looks[0].peds.push((ped(2), Instant::now()));
         assert!(shop.full(5, here).is_some());
+    }
+
+    #[test]
+    fn one_given_up_after_it_came_is_taken_away_until_it_is_gone_and_its_look_held_till_then() {
+        let mut shop = Shop { looks: vec![look(1)], ..Shop::default() };
+        let request = shop.ask([1, 9, 3]);
+        shop.worn_by(request, ped(1));
+        shop.take_away(ped(1));
+        shop.take_away(ped(1));
+        assert_eq!(shop.retiring.len(), 1, "once");
+        let now = Instant::now();
+        let mut asked = Vec::new();
+        assert!(shop.retire(now, |_| Some(true), |g| asked.push(g)).is_empty());
+        assert_eq!(asked, [ped(1)]);
+        assert!(shop.done(now + LOOK_KEPT * 2, |_| Some(false)).is_empty(), "still being taken away");
+        // Handed on at a reload with the tries it has left.
+        let (_, retiring) = read(&write(&shop.looks, &shop.retiring).unwrap()).unwrap();
+        assert_eq!((retiring[0].ped, retiring[0].tries), (ped(1), 1));
+        assert!(shop.retire(now + LOOK_KEPT * 2, |_| Some(false), |_| panic!()).is_empty());
+        assert!(shop.done(now + LOOK_KEPT * 2, |_| Some(false)).is_empty(), "gone, but not for long");
+        assert_eq!(shop.done(now + LOOK_KEPT * 4, |_| Some(false)).len(), 1);
     }
 
     #[test]

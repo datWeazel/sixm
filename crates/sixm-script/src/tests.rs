@@ -233,6 +233,24 @@ fn timers_fire_when_due() {
     assert_eq!(vm.eval("return once").unwrap(), json!(1));
 }
 
+/// Script work under the time limit: not a pass or fail.
+/// `cargo test --release -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn the_time_limit_costs_little() {
+    let (vm, _) = vm();
+    vm.load("t", "function work() local n = 0 for i = 1, 1000000 do n += i % 7 end return n end
+        local function f(x) return x + 1 end
+        function calls() local n = 0 for i = 1, 1000000 do n = f(n) end return n end").unwrap();
+    for name in ["work", "calls"] {
+        let t = Instant::now();
+        for _ in 0..5 {
+            vm.eval(&format!("return {name}()")).unwrap();
+        }
+        println!("{name}: {:6.2} ms a run", t.elapsed().as_secs_f64() * 1e3 / 5.0);
+    }
+}
+
 #[test]
 fn hosts_add_functions() {
     let (vm, _) = vm();

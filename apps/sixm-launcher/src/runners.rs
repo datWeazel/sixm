@@ -35,6 +35,9 @@ pub enum Family {
     ReVictory,
     /// OceanDrive, kilo-nvidia, FoxHound: %LOCALAPPDATA%\victory\mods only.
     Victory,
+    /// A program we don't know by name or by what it reads, beside a mods
+    /// folder that already holds mods (LMB, new forks): install only.
+    Other,
 }
 
 impl Family {
@@ -49,6 +52,7 @@ impl Family {
             Family::Jaxe => "Jaxe",
             Family::ReVictory => "ReVIctory",
             Family::Victory => "OceanDrive / kilo-nvidia / FoxHound",
+            Family::Other => "a runner with its own mods folder",
         }
     }
     /// One short word for the server's join stats and the log.
@@ -62,6 +66,7 @@ impl Family {
             Family::Jaxe => "jaxe",
             Family::ReVictory => "revictory",
             Family::Victory => "victory",
+            Family::Other => "other",
         }
     }
     pub fn loads_mods(self) -> bool {
@@ -72,7 +77,7 @@ impl Family {
     pub fn start_verb(self) -> Option<&'static str> {
         match self {
             Family::MiniXs => Some("play"),
-            Family::Jaxe | Family::NoLoader => None,
+            Family::Jaxe | Family::NoLoader | Family::Other => None,
             _ => Some("run"),
         }
     }
@@ -91,7 +96,7 @@ impl Family {
             Family::Jaxe => (&[], &["JAXE_NO_MODS"]),
             Family::ReVictory => (&[("VICTORY_MODS", "1")], &["VICTORY_NO_MODS"]),
             Family::Victory => (&[], &["VICTORY_NO_MODS"]),
-            Family::NoLoader => (&[], &[]),
+            Family::NoLoader | Family::Other => (&[], &[]),
         }
     }
     /// A plain line for players about anything special.
@@ -103,7 +108,12 @@ impl Family {
             Family::ReVictory => Some(
                 "ReVIctory loads mods only when VICTORY_MODS=1 is set, and its own launcher clears it: start the game from the FasterMP launcher.",
             ),
-            Family::Jaxe => Some("FasterMP is installed; start Jaxe the way you always do."),
+            Family::Jaxe => Some(
+                "Start Jaxe the way you always do, with mods turned on in its launcher's settings.",
+            ),
+            Family::Other => Some(
+                "FasterMP goes into this runner's mods folder: start the game the way you always do, with mods turned on.",
+            ),
             Family::LarpApi => Some(
                 "This larp loads mods only from the folder LARP_MODS names: start it from the FasterMP launcher, which sets it.",
             ),
@@ -181,6 +191,26 @@ fn memfind(hay: &[u8], needle: &[u8]) -> bool {
     false
 }
 
+/// A `mods` folder beside the program (or beside its `bin\`) that holds a
+/// mod or the host's log: proof the runner loads mods, whatever it reads.
+fn mods_in_use(exe: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    [Some(dir.join("mods")), dir.parent().map(|r| r.join("mods"))]
+        .into_iter()
+        .flatten()
+        .find(|m| {
+            std::fs::read_dir(m).is_ok_and(|rd| {
+                rd.flatten().take(500).any(|e| {
+                    let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    n.ends_with(".dll") || n == "sixm-host.log"
+                })
+            })
+        })
+}
+
+/// What the launcher looks for, for messages.
+pub const LOOKED_FOR: &str = "larp.exe, vodka.exe, MiniXS.exe, darner.exe, jaxe.exe, victory.exe or Foxhound.exe, or another program beside a mods folder that holds mods";
+
 /// Which runner a program is: by its name, then by what it reads. Remembered,
 /// so the window can ask again for free.
 pub fn family(exe: &Path) -> Result<Family, String> {
@@ -213,7 +243,9 @@ fn family_of(exe: &Path) -> Result<Family, String> {
         "victory.exe" if m.revictory && m.victory_mods => Family::ReVictory,
         "victory.exe" => Family::Victory,
         "larp.exe" if m.read && !m.larp_no_mods && m.larp_mods => Family::LarpApi,
-        "larp.exe" if m.read && !m.larp_no_mods => Family::NoLoader,
+        // A build without LARP_NO_MODS whose mods folder is in use loads mods
+        // some other way (LMB): not "can't load mods".
+        "larp.exe" if m.read && !m.larp_no_mods && mods_in_use(exe).is_none() => Family::NoLoader,
         "larp.exe" => Family::Larp,
         _ if m.darner => Family::Darner,
         _ if m.jaxe => Family::Jaxe,
@@ -222,9 +254,10 @@ fn family_of(exe: &Path) -> Result<Family, String> {
         // VODKA reads LARP_MODS_DIR and only the folder beside itself.
         _ if m.larp_no_mods && m.larp_mods_dir => Family::Vodka,
         _ if m.larp_no_mods => Family::Larp,
+        _ if mods_in_use(exe).is_some() => Family::Other,
         _ => {
             return Err(format!(
-                "{} isn't a runner FasterMP knows, and it doesn't say which mods folders it reads. Pick the runner's own program (larp.exe, vodka.exe, victory.exe...).",
+                "{} isn't a runner FasterMP knows, and there's no mods folder with mods beside it. Looked for {LOOKED_FOR}.",
                 exe.display()
             ));
         }
@@ -270,6 +303,7 @@ pub fn folders(
         Family::Victory => out.push(local.join("victory/mods")),
         // Whatever we name in LARP_MODS; the usual folder otherwise.
         Family::LarpApi => out.push(extra.map_or_else(|| local.join("larp/mods"), Path::to_owned)),
+        Family::Other => out.extend(mods_in_use(exe)),
         Family::NoLoader => {}
     }
     let mut seen = Vec::<String>::new();
@@ -298,6 +332,7 @@ fn preferred(f: Family, exe: &Path, list: &[PathBuf]) -> Option<PathBuf> {
         Family::Vodka => list.first().cloned(),
         // Not the game's own folder: it may be read-only.
         Family::ReVictory | Family::Victory | Family::LarpApi => list.last().cloned(),
+        Family::Other => list.first().cloned(),
         Family::NoLoader => None,
     }
 }
@@ -358,6 +393,65 @@ fn exes_in(dir: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Runners in a folder the player picked: the programs we know by name in it,
+/// `bin\` or `target\release`, else any other program there that says what
+/// it is or sits beside a mods folder in use (not the game, not uninstallers).
+pub fn in_folder(dir: &Path) -> Vec<PathBuf> {
+    let known = exes_in(dir);
+    if !known.is_empty() {
+        return known;
+    }
+    let mut out: Vec<(bool, PathBuf)> = ["", "bin", "target/release"]
+        .iter()
+        .filter_map(|s| std::fs::read_dir(dir.join(s)).ok())
+        .flat_map(|rd| rd.flatten().take(200).map(|e| e.path()))
+        .filter(|p| {
+            let n = p.file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+            n.ends_with(".exe")
+                && !["game_scarlett", "unins", "sixm", "crash", "setup"]
+                    .iter()
+                    .any(|w| n.contains(w))
+        })
+        .filter_map(|p| family(&p).ok().map(|f| (f == Family::Other, p)))
+        .collect();
+    // Programs that say what they are first; launchers last.
+    out.sort_by_key(|(other, p)| {
+        let n = p.to_string_lossy().to_ascii_lowercase();
+        (*other, n.contains("launcher"))
+    });
+    out.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The runner the player means by a path: the program itself, or one found in
+/// the folder picked (or the folder of any file in it, like its launcher).
+pub fn resolve_pick(p: &Path) -> Result<PathBuf, String> {
+    if p.is_file() && known_exe(p) {
+        return Ok(p.to_owned());
+    }
+    let dir = if p.is_dir() { p } else { p.parent().unwrap_or(p) };
+    // A runner we know by name beside it wins over the file itself (its launcher).
+    if let Some(exe) = exes_in(dir).into_iter().next() {
+        return Ok(exe);
+    }
+    let exe = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"));
+    if exe && p.is_file() && family(p).is_ok() {
+        return Ok(p.to_owned());
+    }
+    let mut found = in_folder(dir);
+    // A file in bin\ or the runner's own launcher one level up.
+    if found.is_empty()
+        && let Some(up) = dir.parent()
+    {
+        found = in_folder(up);
+    }
+    found.into_iter().next().ok_or_else(|| {
+        format!(
+            "No runner in {}. Looked for {LOOKED_FOR}. Pick the folder your runner is in.",
+            dir.display()
+        )
+    })
 }
 
 /// Runners named anywhere in a launcher's settings: any absolute path to a
@@ -613,6 +707,44 @@ mod tests {
         let list = folders(Family::Victory, &rv, Some(&game), &local, None);
         assert_eq!(list, vec![local.join("victory/mods")]);
         assert!(install_folder(Family::NoLoader, &city, &[]).is_none());
+    }
+
+    /// Install complaints 12-16..12-19: runners not found (LMB, forks), a
+    /// larp build called "can't load mods" though its mods folder was in use.
+    #[test]
+    fn a_runner_is_found_by_its_mods_folder_and_by_a_picked_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let p = |n: &str| t.path().join(n);
+        // A fork with a name we don't know, beside a mods folder with a mod.
+        exe(&p("LMB/LMB.exe"), &["nothing"]);
+        fs::create_dir_all(p("LMB/mods")).unwrap();
+        fs::write(p("LMB/mods/trainer.dll"), b"MZ").unwrap();
+        assert_eq!(family(&p("LMB/LMB.exe")).unwrap(), Family::Other);
+        let list = folders(Family::Other, &p("LMB/LMB.exe"), None, t.path(), None);
+        assert_eq!(list, vec![p("LMB/mods")]);
+        assert_eq!(
+            install_folder(Family::Other, &p("LMB/LMB.exe"), &list),
+            Some(p("LMB/mods"))
+        );
+        assert!(Family::Other.start_verb().is_none());
+        // A larp.exe that doesn't read LARP_NO_MODS but whose mods are in use.
+        exe(&p("fork/bin/larp.exe"), &["LARP_DATA_DIR"]);
+        fs::create_dir_all(p("fork/mods")).unwrap();
+        fs::write(p("fork/mods/sixm-host.log"), b"host: DLL loaded").unwrap();
+        assert_eq!(family(&p("fork/bin/larp.exe")).unwrap(), Family::Larp);
+        // Picking a folder, or any file in it, finds the runner; the runner's
+        // own launcher beside it isn't taken for the runner.
+        exe(&p("V/vodka.exe"), &[]);
+        exe(&p("V/vodka-launcher.exe"), &["LARP_NO_MODS", "LARP_MODS_DIR"]);
+        assert_eq!(resolve_pick(&p("V")).unwrap(), p("V/vodka.exe"));
+        assert_eq!(resolve_pick(&p("V/vodka-launcher.exe")).unwrap(), p("V/vodka.exe"));
+        assert_eq!(resolve_pick(&p("LMB")).unwrap(), p("LMB/LMB.exe"));
+        assert_eq!(resolve_pick(&p("fork")).unwrap(), p("fork/bin/larp.exe"));
+        fs::write(p("LMB/readme.txt"), b"").unwrap();
+        assert_eq!(resolve_pick(&p("LMB/readme.txt")).unwrap(), p("LMB/LMB.exe"));
+        fs::create_dir_all(p("empty")).unwrap();
+        let e = resolve_pick(&p("empty")).unwrap_err();
+        assert!(e.contains("Looked for") && e.contains("vodka.exe"), "{e}");
     }
 
     #[test]

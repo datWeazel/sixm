@@ -5284,8 +5284,10 @@ async fn serve(conn: quinn::Connection, waiting: Waiting, shared: Shared, log: L
                         // Model changes can legitimately repeat identical items. Limit
                         // send frequency separately rather than deduplicating the payload.
                         if !looks.take() { continue; }
+                        // A cut list is no longer the whole look.
+                        let cut = items.len() > 64;
                         items.truncate(64);
-                        let variants = variants.and_then(|v| v.checked(&items));
+                        let variants = variants.and_then(|mut v| { v.whole &= !cut; v.checked(&items) });
                         let mut h = hub(&shared);
                         let Some(me) = h.peers.get_mut(&id) else { continue };
                         // A replaced connection must not re-publish its old outfit.

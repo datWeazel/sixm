@@ -44,6 +44,13 @@ const SPRITE_RACE: u32 = 0x7FEC_961B;
 /// `blip_style_store`: the style the game gives its own shops, and the one a
 /// script's icon is put on. Seen in the game with five icons, 2026-12-16.
 const STYLE_STORE: u32 = 0xFF09_764C;
+/// `blip_style_objective` and `blip_style_companion`: the pause map's Personal
+/// list takes a blip that has one of them among its styles (see `playerblips`),
+/// six of each and no more. They go on first and the mark's own style over
+/// them, so that only the list sees them. Seen 2026-12-17.
+const STYLES_LISTED: [u32; 2] = [STYLE_OBJECTIVE, 0x1936_5607];
+/// Rows the list has for each of them.
+const ROWS_EACH: usize = 6;
 /// The game's own styles that, put on a script's mark as a modifier after its
 /// sprite, change only its colour: the icon stays. For an icon on a pin, these
 /// colour the pin (the icon black; white on the black one). White is what
@@ -299,6 +306,10 @@ pub(crate) struct Mark {
     /// The style that gives the icon its colour ([`PIN_COLOURS`],
     /// [`ICON_COLOURS`]).
     tint: Option<u32>,
+    /// What puts it in the pause map's Personal list ([`STYLES_LISTED`]): as
+    /// parsed, whether the script asked for a row; after [`share_rows`], the
+    /// style it got, or none.
+    listed: Option<u32>,
 }
 
 impl Mark {
@@ -331,6 +342,15 @@ impl Mark {
             return Err(format!("unknown {field} {name:?}: use {}", names.join(", ")));
         };
         self.tint = *tint;
+        Ok(self)
+    }
+
+    /// The mark in the map's own list, where a player finds it by its label.
+    fn listed(mut self, listed: bool) -> Result<Mark, String> {
+        if listed && self.kind.beam() {
+            return Err("a next or finish mark is the game's own checkpoint: it can't be listed".to_owned());
+        }
+        self.listed = listed.then_some(STYLES_LISTED[0]);
         Ok(self)
     }
 }
@@ -391,11 +411,11 @@ pub(crate) fn mark(
         Kind::Organizer => "Race organizer",
         Kind::Place => "Place",
     }));
-    Ok(Mark { pos, kind, label, icon, custom_icon, tint: None })
+    Ok(Mark { pos, kind, label, icon, custom_icon, tint: None, listed: None })
 }
 
 /// `race.marks(list)`: a list of `{x, y, z, kind, label?, icon?,
-/// colour?, icon_colour?}` tables.
+/// colour?, icon_colour?, listed?}` tables.
 pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Mark>> {
     let mut out = Vec::new();
     for entry in list.sequence_values::<Table>() {
@@ -410,6 +430,7 @@ pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Mark>> {
         let icon: Option<String> = entry.get("icon")?;
         let colour: Option<String> = entry.get("colour")?;
         let icon_colour: Option<String> = entry.get("icon_colour")?;
+        let listed: Option<bool> = entry.get("listed")?;
         out.push(
             mark(
                 entry.get("x")?,
@@ -420,6 +441,7 @@ pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Mark>> {
                 icon.as_deref(),
             )
             .and_then(|m| m.coloured(colour.as_deref(), icon_colour.as_deref()))
+            .and_then(|m| m.listed(listed.unwrap_or(false)))
             .map_err(mlua::Error::runtime)?,
         );
     }
@@ -431,6 +453,41 @@ pub(crate) fn parse(list: &Table) -> mlua::Result<Vec<Mark>> {
 /// loses the ones past that.
 pub(crate) fn merged(by_resource: &std::collections::BTreeMap<String, Vec<Mark>>) -> Vec<Mark> {
     by_resource.values().flatten().take(MAX_MARKS).cloned().collect()
+}
+
+/// Which of [`STYLES_LISTED`] a mark is in the list by without asking: the
+/// kinds drawn in the objective style. A checkpoint's own blip is the game's
+/// and its style not read, so `next` and `finish` count as objective too.
+fn own_row(mark: &Mark) -> Option<usize> {
+    if mark.kind.beam() {
+        return Some(0);
+    }
+    STYLES_LISTED.iter().position(|s| *s == mark.style())
+}
+
+/// The rows of the pause map's Personal list, given out again each frame.
+/// Every blip with one of [`STYLES_LISTED`] goes in it, and the game shows
+/// [`ROWS_EACH`] of each style, so the rows are counted over everything that
+/// makes such blips: first those in the list whatever they ask (`companions`,
+/// the player blips and the FiveM scripts' blips, then the marks drawn in the
+/// objective style, see [`own_row`]), then the marks asking for a row: the
+/// race resource's in its order, then `map.marks` in resource-name order and
+/// each resource's list order. A mark gets the objective style while it has
+/// room, then the companion one; a mark with no room left keeps its ordinary
+/// blip. A row freed (a player gone, a resource stopped) goes to the next mark
+/// asking on the next frame.
+pub(crate) fn share_rows(companions: usize, race: &mut [Mark], marks: &mut [Mark]) {
+    let mut free = [ROWS_EACH, ROWS_EACH.saturating_sub(companions)];
+    for i in race.iter().chain(marks.iter()).filter_map(own_row) {
+        free[i] = free[i].saturating_sub(1);
+    }
+    for mark in race.iter_mut().chain(marks.iter_mut()).filter(|m| m.listed.is_some()) {
+        let room = if own_row(mark).is_some() { None } else { (0..STYLES_LISTED.len()).find(|&i| free[i] > 0) };
+        mark.listed = room.map(|i| {
+            free[i] -= 1;
+            STYLES_LISTED[i]
+        });
+    }
 }
 
 pub(crate) fn supported(m: &Mod) -> bool {
@@ -559,11 +616,14 @@ impl Backend for Native<'_> {
             .m
             .call(
                 n::BLIP_ADD_FOR_COORDS,
-                &Args::new().int(mark.style() as i32).vector(vec(pos)),
+                &Args::new().int(mark.listed.unwrap_or_else(|| mark.style()) as i32).vector(vec(pos)),
             )?
             .int();
         if h == 0 || !self.exists(h, kind) {
             return None;
+        }
+        if mark.listed.is_some() {
+            let _ = self.m.call(n::BLIP_ADD_MODIFIER, &Args::new().int(h).int(mark.style() as i32));
         }
         if let Some(sprite) = mark.sprite() {
             let _ = self.m.call(n::SET_BLIP_SPRITE, &Args::new().int(h).int(sprite as i32).bool(true));
@@ -715,7 +775,7 @@ impl RaceMarks {
             if let (Some(live), Some(w)) = (slot.as_mut(), target) {
                 let kind = w.kind;
                 // Another colour is another blip: its style would go on top of the last one.
-                let same = live.mark.kind == kind && live.mark.icon == w.icon && live.mark.tint == w.tint;
+                let same = live.mark.kind == kind && live.mark.icon == w.icon && live.mark.tint == w.tint && live.mark.listed == w.listed;
                 if same && engine.exists(live.handle, kind) {
                     let stays = d2(live.mark.pos, w.pos) < 0.1225;
                     if stays || engine.move_to(live.handle, kind, w.pos) {
@@ -1564,6 +1624,103 @@ mod tests {
         // Back to none: a new blip the game is asked nothing more about.
         t.reconcile(&[bank(20.0, None, None).unwrap()], &mut e);
         assert_eq!((e.next, e.removed, e.tints.len()), (3, 2, 2));
+    }
+
+    /// Each resource's marks as `map.marks` takes them, merged and given
+    /// their rows: what the client draws on a frame.
+    fn drawn(companions: usize, race: &[Mark], by: &[(&str, Vec<Mark>)]) -> (Vec<Mark>, Vec<Mark>) {
+        let by: std::collections::BTreeMap<String, Vec<Mark>> = by.iter().map(|(k, v)| ((*k).to_owned(), v.clone())).collect();
+        let (mut race, mut all) = (race.to_vec(), merged(&by));
+        share_rows(companions, &mut race, &mut all);
+        (race, all)
+    }
+
+    fn listed_place(i: usize, listed: bool) -> Mark {
+        m(i as f32, "place", "Shop").listed(listed).unwrap()
+    }
+
+    fn rows(marks: &[Mark]) -> [usize; 2] {
+        [0, 1].map(|i| marks.iter().filter(|m| m.listed == Some(STYLES_LISTED[i])).count())
+    }
+
+    #[test]
+    fn the_maps_list_has_twelve_rows_for_the_first_who_ask() {
+        // Every third one isn't asked for: it takes no row.
+        let of = |from: usize| (from..from + 15).map(|i| listed_place(i, i % 3 != 0)).collect::<Vec<_>>();
+        let (_, all) = drawn(0, &[], &[("a", of(0)), ("b", of(15))]);
+        assert_eq!(all.len(), 30, "the others stay on the map");
+        let got: Vec<u32> = all.iter().filter_map(|m| m.listed).collect();
+        assert_eq!(got, [[STYLES_LISTED[0]; ROWS_EACH], [STYLES_LISTED[1]; ROWS_EACH]].concat());
+        assert!(all.iter().all(|m| m.listed.is_none() || m.pos[0] as usize % 3 != 0));
+        // The game's own checkpoint isn't a blip of ours to list.
+        assert!(m(0.0, "next", "Go").listed(true).unwrap_err().contains("checkpoint"));
+        assert!(m(0.0, "next", "Go").listed(false).is_ok());
+    }
+
+    #[test]
+    fn the_list_is_counted_over_players_races_and_every_resource() {
+        let asks = |from: usize, n: usize| (from..from + n).map(|i| listed_place(i, true)).collect::<Vec<_>>();
+        // A race on: the next checkpoint, the one after and the grid spot are
+        // in the objective rows whatever they ask, and the race asks one row.
+        let race = vec![m(100.0, "next", "Go"), m(101.0, "after", "Then"), m(102.0, "grid", "You"), listed_place(103, true)];
+        // An `after` mark of a resource is in it too, without asking.
+        let mut taxi = asks(20, 3);
+        taxi.push(m(30.0, "after", "Pickup"));
+        let shops = asks(0, 8);
+        // Two players' blips and one FiveM blip: three companion rows.
+        let (race_drawn, all) = drawn(3, &race, &[("shops", shops.clone()), ("taxi", taxi.clone())]);
+        assert_eq!(rows(&race_drawn), [1, 0], "the race's own ask comes before the resources'");
+        // Objective: 3 race + 1 taxi `after` are there; 1 left for the race's
+        // ask, 1 for the first shop. Companion: 3 left, for the next shops.
+        let got: Vec<Option<u32>> = all.iter().map(|m| m.listed).collect();
+        let (o, c) = (Some(STYLES_LISTED[0]), Some(STYLES_LISTED[1]));
+        assert_eq!(&got[..8], &[o, c, c, c, None, None, None, None], "shops, by list order");
+        assert_eq!(&got[8..], &[None; 4], "taxi comes after shops by name: no room left");
+        assert_eq!(all.len(), 12, "the marks without a row stay on the map");
+        let total = |r: &[Mark], a: &[Mark]| {
+            let own = r.iter().chain(a).filter(|m| own_row(m) == Some(0)).count();
+            [rows(r)[0] + rows(a)[0] + own, rows(r)[1] + rows(a)[1] + 3]
+        };
+        assert_eq!(total(&race_drawn, &all), [ROWS_EACH; 2], "never more than the game shows");
+
+        // The race stops: its three objective blips and its ask go, and the
+        // rows go to the next marks asking, the shops first.
+        let (_, all) = drawn(3, &[], &[("shops", shops.clone()), ("taxi", taxi.clone())]);
+        let got: Vec<Option<u32>> = all.iter().map(|m| m.listed).collect();
+        assert_eq!(&got[..8], &[o, o, o, o, o, c, c, c]);
+        assert_eq!(&got[8..], &[None; 4]);
+        // A player leaves: one more companion row, to the taxi's first ask.
+        let (_, all) = drawn(2, &[], &[("shops", shops.clone()), ("taxi", taxi.clone())]);
+        assert_eq!(all[8].listed, c);
+        assert_eq!(rows(&all), [5, 4]);
+        // The shops resource stops: the taxi has all the room it asks for.
+        let (_, all) = drawn(2, &[], &[("taxi", taxi.clone())]);
+        assert_eq!(all.iter().map(|m| m.listed).collect::<Vec<_>>(), [o, o, o, None]);
+        // Six players or more: no companion row is left for marks.
+        let (_, all) = drawn(64, &[], &[("shops", shops)]);
+        assert_eq!(rows(&all), [ROWS_EACH, 0]);
+    }
+
+    #[test]
+    fn a_mark_in_the_objective_style_is_in_the_list_without_a_second_style() {
+        let after = m(1.0, "after", "Then").listed(true).unwrap();
+        let (_, all) = drawn(0, &[], &[("a", vec![after])]);
+        assert_eq!(all[0].listed, None, "it is made in its own style, already the list's");
+        assert_eq!(own_row(&all[0]), Some(0));
+        // A `place` with an icon is drawn in the store style: not in the list.
+        let shop = mark(1.0, 0.0, 0.0, "place", Some("Gun"), Some("0x7FEC961B")).unwrap();
+        assert_eq!(own_row(&shop), None);
+    }
+
+    #[test]
+    fn a_mark_is_remade_when_it_gets_a_row() {
+        let (mut e, mut t) = (Mock::default(), RaceMarks::default());
+        let shop = |listed| m(1.0, "place", "Shop").listed(listed).unwrap();
+        t.reconcile(&[shop(false)], &mut e);
+        t.reconcile(&[shop(false)], &mut e);
+        assert_eq!((e.next, e.removed), (1, 0));
+        t.reconcile(&[shop(true)], &mut e);
+        assert_eq!((e.next, e.removed), (2, 1), "its first style is the list's");
     }
 
     #[test]

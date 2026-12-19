@@ -2,8 +2,10 @@ name: server list
 
 on:
   pull_request:
+    paths: ["apps/sixm-list/**", ".github/workflows/list.yml"]
   push:
     branches: [main]
+    paths: ["apps/sixm-list/**", ".github/workflows/list.yml"]
   # By hand, for a pull request as it would be after merging:
   # gh workflow run list.yml -f pr=<number>
   workflow_dispatch:
@@ -14,6 +16,10 @@ on:
 
 permissions:
   contents: read
+
+concurrency:
+  group: list-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   list:

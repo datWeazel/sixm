@@ -4,7 +4,8 @@
 //! drawn with shapes: no pictures, fonts or names from any game.
 
 use crate::{
-    Act, Americas, Profile, act, describe, discover, env_path, json, plan,
+    Act, Americas, Installed, Profile, act, describe, discover, env_path, installed, json,
+    last_start_problem, move_strays, plan,
     runners::{self, Family, Found},
     save_profile,
 };
@@ -70,9 +71,13 @@ struct App {
 struct Shown {
     game: PathBuf,
     folder: PathBuf,
-    installed: bool,
+    installed: Installed,
     note: Option<&'static str>,
     hidden: usize,
+    /// What went wrong at the last start, from the host's log.
+    problem: Option<String>,
+    /// The folder of FasterMP files this runner doesn't read, if any.
+    stray: Option<PathBuf>,
 }
 
 pub fn run() -> ExitCode {
@@ -150,7 +155,9 @@ fn pick_file(title: &str) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::{
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
-    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0\0".encode_utf16().collect();
+    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0Any file in the folder\0*.*\0\0"
+        .encode_utf16()
+        .collect();
     let title: Vec<u16> = title.encode_utf16().chain([0]).collect();
     let mut buf = vec![0u16; 2048];
     // SAFETY: all pointers outlive the call; the struct is zeroed first.
@@ -210,8 +217,9 @@ impl App {
         let p = self.profile_for_choice();
         self.shown = self.chosen.map(|_| {
             plan(p, &self.a, &self.local, &self.founds()).map(|sel| Shown {
-                installed: sel.host_dir.join("sixm_host.dll").is_file()
-                    && sel.mods.join("sixm.dll").is_file(),
+                installed: installed(&sel),
+                problem: last_start_problem(&sel),
+                stray: crate::strays(&sel).first().and_then(|f| f.parent()).map(Path::to_owned),
                 game: sel.game,
                 folder: sel.host_dir,
                 note: sel.family.note(),
@@ -220,14 +228,22 @@ impl App {
         });
     }
 
+    /// Keeps the runner picked (and the game), so the next start shows the same
+    /// one: a runner we can't start was forgotten before, and showed "not yet".
+    fn remember(&mut self) {
+        let p = self.profile_for_choice();
+        if p.larp.is_some() && p.larp != self.profile.larp {
+            self.profile.larp = p.larp;
+        }
+        if let Err(e) = save_profile(&self.profile, &self.settings) {
+            self.lines.push(format!("Could not save your choice: {e}"));
+        }
+    }
+
     fn start(&mut self, what: Act) {
         let p = self.profile_for_choice();
         if what != Act::OpenMods {
-            let mut saved = p.clone();
-            saved.mods = self.profile.mods.clone();
-            if let Err(e) = save_profile(&saved, &self.settings) {
-                self.lines.push(format!("Could not save your choice: {e}"));
-            }
+            self.remember();
         }
         self.busy = Some(what);
         self.status = None;
@@ -343,9 +359,16 @@ impl App {
                     self.scan();
                 }
                 if small_button(ui, "+ Add runner").clicked()
-                    && let Some(exe) =
-                        pick_file("Pick your runner's program (larp.exe, vodka.exe...)")
+                    && let Some(file) =
+                        pick_file("Pick your runner's program, or any file in its folder")
                 {
+                    let exe = match runners::resolve_pick(&file) {
+                        Ok(exe) => exe,
+                        Err(e) => {
+                            self.status = Some((false, e));
+                            return;
+                        }
+                    };
                     let mut found = self.founds();
                     runners::push(&mut found, exe.clone(), "picked by you", None);
                     if !self.rows.iter().any(|r| r.found.exe == exe) {
@@ -355,6 +378,7 @@ impl App {
                         });
                     }
                     self.chosen = self.rows.iter().position(|r| r.found.exe == exe);
+                    self.remember();
                     self.refresh();
                 }
             });
@@ -382,6 +406,7 @@ impl App {
                 }
                 if let Some(i) = clicked {
                     self.chosen = Some(i);
+                    self.remember();
                     self.refresh();
                 }
             });
@@ -405,13 +430,38 @@ impl App {
                 ui.horizontal(|ui| {
                     label(ui, "FASTERMP", 12.0, CYAN);
                     label(ui, &short(&s.folder, 50), 12.0, DIM);
-                    let (text, color) = if s.installed {
-                        ("installed", GREEN)
-                    } else {
-                        ("not yet", AMBER)
+                    let (text, color) = match s.installed {
+                        Installed::Yes => ("installed".to_owned(), GREEN),
+                        Installed::Missing(f) => (format!("{f} missing"), AMBER),
+                        Installed::No => ("not yet".to_owned(), AMBER),
                     };
-                    label(ui, text, 12.0, color);
+                    label(ui, &text, 12.0, color);
                 });
+                if let Some(stray) = s.stray.as_ref().filter(|_| s.installed != Installed::Yes) {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "FasterMP is in {}, which this runner doesn't load mods from.",
+                                short(stray, 48)
+                            ))
+                            .size(12.0)
+                            .color(AMBER),
+                        )
+                        .wrap(),
+                    );
+                    if small_button(ui, "Move it to the right folder").clicked() {
+                        let p = self.profile_for_choice();
+                        let r = plan(p, &self.a, &self.local, &self.founds())
+                            .and_then(|sel| move_strays(&sel));
+                        self.status = Some((r.is_ok(), r.unwrap_or_else(|e| e)));
+                        self.refresh();
+                    }
+                }
+                if let Some(problem) = &s.problem {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(problem).size(12.0).color(RED)).wrap(),
+                    );
+                }
                 if let Some(note) = s.note {
                     ui.add(
                         egui::Label::new(egui::RichText::new(note).size(12.0).color(AMBER)).wrap(),
@@ -549,7 +599,7 @@ fn chip(f: &Result<Family, String>) -> (&'static str, Color32) {
     match f {
         Ok(Family::NoLoader) => ("CAN'T LOAD MODS", RED),
         Ok(Family::ReVictory | Family::LarpApi) => ("PLAY FROM HERE", AMBER),
-        Ok(Family::Jaxe) => ("INSTALL ONLY", AMBER),
+        Ok(Family::Jaxe | Family::Other) => ("INSTALL ONLY", AMBER),
         Ok(_) => ("READY", GREEN),
         Err(_) => ("UNKNOWN", DIM),
     }

@@ -203,6 +203,54 @@ mod regression {
         for day in 4..=9 { assert!(dir.join(format!("day-{day}.db")).is_file()); }
         assert_eq!(fs::read(dir.join("day-10.db")).unwrap(), vec![9u8; 1024]);
     }
+
+    // A snapshot can go bad after publication and still have its SQLite header.
+    fn rotate_with_damage(day: u8, damage: impl FnOnce(&mut Vec<u8>)) {
+        let tmp = Scratch::new();
+        fs::create_dir(tmp.0.join("db")).unwrap();
+        let db = Connection::open(tmp.0.join("db/x.db")).unwrap();
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE t(x); INSERT INTO t VALUES (42)")
+            .unwrap();
+        let daily = owner::Job::daily(Default::default(), "x.db".into());
+        let cfg = Settings::default();
+        daily.one(&tmp.0, &cfg, "x.db").unwrap();
+        let dir = tmp.0.join("backups/x.db");
+        let first = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let good = fs::read(&first).unwrap();
+        fs::rename(first, dir.join("day-1.db")).unwrap();
+        for n in 2..=7 {
+            fs::write(dir.join(format!("day-{n}.db")), &good).unwrap();
+        }
+        let mut damaged = good.clone();
+        damage(&mut damaged);
+        fs::write(dir.join(format!("day-{day}.db")), &damaged).unwrap();
+
+        // Six old copies still restore. Keep all six, today's, and the damaged file.
+        daily.one(&tmp.0, &cfg, "x.db").unwrap();
+        for n in 1..=7 {
+            let path = dir.join(format!("day-{n}.db"));
+            assert!(path.is_file(), "lost day {n}");
+            let expected = if n == day { &damaged } else { &good };
+            assert_eq!(&fs::read(path).unwrap(), expected);
+        }
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 8);
+    }
+
+    #[test]
+    fn a_short_daily_copy_does_not_displace_a_good_one() {
+        rotate_with_damage(7, |bytes| bytes.truncate(512));
+    }
+
+    #[test]
+    fn a_damaged_daily_copy_of_the_right_size_does_not_displace_a_good_one() {
+        rotate_with_damage(7, |bytes| bytes[512..].fill(0));
+    }
+
+    #[test]
+    fn a_damaged_daily_copy_past_the_cutoff_is_kept_for_inspection() {
+        rotate_with_damage(1, |bytes| bytes[512..].fill(0));
+    }
+
     #[test]
     fn daily_reader_does_not_block_either_file_in_the_lane() {
         let tmp = Scratch::new();

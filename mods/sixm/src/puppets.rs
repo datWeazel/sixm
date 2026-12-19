@@ -3348,6 +3348,8 @@ pub fn fighting_tick(m: &Mod, view: &View, _local_model: u64, shared: &[(u32, Gu
         p.dressed.mark_hat(model, view.look_variants.get(id)
             .filter(|v| v.model == model && p.look.is_some())
             .and_then(|v| v.knocked_off.first().copied()));
+        p.dressed.mark_whole(view.look_variants.get(id)
+            .is_some_and(|v| v.whole && v.model == model && p.look.is_some()));
         let declared=unbound.get(id).is_some_and(|cars|cars.iter().any(|(model,at)|*model==s.vehicle && at.distance(v3(s.pos))<RIDE_NEAR));
         p.owner = Some(*id);
         p.distant = here.is_none_or(|h| v3(newest.pos).distance(h) > 40.0);

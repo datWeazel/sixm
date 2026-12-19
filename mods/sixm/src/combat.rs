@@ -1762,7 +1762,7 @@ pub fn tick(m: &Mod, client: &Client, view: &View, wanted: &mut crate::wanted::S
     let no_focus = part(P::DISABLE_FOCUS);
     let drain = stamina.then(crate::resources::stamina_drain);
     crate::money_hud::update(m, crate::money_hud::Parts {
-        cash: part(P::HIDE_CASH),
+        cash: part(P::HIDE_CASH) || (crate::story::free(m) && crate::net::hides_cash(view)),
         tabs: part(P::HIDE_MAP_TABS),
         feeds: part(P::HIDE_STORY_FEEDS),
         focus: no_focus,

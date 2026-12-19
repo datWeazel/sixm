@@ -173,7 +173,7 @@ pub(super) fn ordinary_render_items(ped:Guid)->Option<Vec<u32>> {
     ordinary_records(ped,None).map(|rs|rs.into_iter().map(|(item,_)|item).collect())
 }
 
-fn classified_variant(v:u32, named:bool, base:bool)->Option<Option<u32>> {
+pub(super) fn classified_variant(v:u32, named:bool, base:bool)->Option<Option<u32>> {
     if v!=0 && named { Some(Some(v)) }
     else if base { Some(None) }
     else { None }

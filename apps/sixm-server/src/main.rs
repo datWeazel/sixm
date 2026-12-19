@@ -140,6 +140,9 @@ struct Args {
     /// `[empty_world_parts]` in server.toml: the parts of an empty world kept on.
     #[arg(skip = larp_net::proto::EmptyParts::ALL)]
     empty_world_parts: larp_net::proto::EmptyParts,
+    /// Hide the game's own cash and bank (BuckMe) on the HUD and the map, empty world or not.
+    #[arg(long)]
+    hide_cash: bool,
     /// No wanted levels in free roam: the police never come (as on servers before wanted levels).
     #[arg(long)]
     no_wanted: bool,
@@ -621,6 +624,7 @@ fn main() {
                 wanted: Some(!args.no_wanted),
                 max_wanted: Some(args.max_wanted),
                 cops: args.no_cops.then_some(false),
+                hide_cash: args.hide_cash.then_some(true),
                 ..World::default()
             };
             if let Err(e) = set_time(&mut world, &args.time) {
@@ -857,7 +861,8 @@ fn empty_parts_off(p: larp_net::proto::EmptyParts) -> String {
         (P::HIDE_STORY_FEEDS, "hide_story_feeds"), (P::BLOCK_WEAPON_WHEEL, "block_weapon_wheel"),
         (P::BLOCK_PHONE, "block_phone"), (P::BLOCK_SHOPS, "block_shops"),
         (P::UNLIMITED_STAMINA, "unlimited_stamina"), (P::DISABLE_FOCUS, "disable_focus"),
-        (P::UNLOCK_DOORS, "unlock_doors"),
+        (P::UNLOCK_DOORS, "unlock_doors"), (P::BLOCK_ATMS, "block_atms"),
+        (P::BLOCK_RENTALS, "block_rentals"), (P::BLOCK_CAR_STORAGE, "block_car_storage"),
     ];
     let off: Vec<&str> = names.iter().filter(|(bit, _)| !p.has(*bit)).map(|(_, name)| *name).collect();
     format!("off: {}", off.join(", "))
@@ -879,7 +884,7 @@ fn show(w: &World) -> String {
         "wanted off".to_owned()
     };
     format!(
-        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}",
+        "{:02}:{:02} ({clock}), weather {weather}, ambient {}, traffic {}, people {}, nameplates {}, cops {}, {wanted}{mode}{}",
         w.hour,
         w.minute,
         if w.ambient { "on" } else { "off" },
@@ -887,6 +892,7 @@ fn show(w: &World) -> String {
         w.people.map_or(1.0, |v| v.value()),
         if w.nameplates == Some(false) { "off" } else { "on" },
         if w.cops == Some(false) { "off" } else { "on" },
+        if w.hide_cash == Some(true) { ", game cash hidden" } else { "" },
     )
 }
 
@@ -2545,7 +2551,7 @@ fn bot(
                     let off = hat_tick.is_some_and(|(_, off): (Instant, bool)| !off);
                     hat_tick = Some((now, off));
                     let extra = off.then(|| larp_net::proto::LookVariants {
-                        model, pairs: vec![], preset: None, knocked_off: vec![item],
+                        model, pairs: vec![], preset: None, knocked_off: vec![item], whole: false,
                     });
                     client.look_with_variants(if off { vec![] } else { vec![item] }, extra);
                 }

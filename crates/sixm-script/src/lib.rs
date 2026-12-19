@@ -210,8 +210,21 @@ impl Vm {
         let strict_nui_deadline=Rc::new(Cell::new(false));
         let strict=strict_nui_deadline.clone();
         let per_call = limits.per_call;
+        // Luau asks at every call and loop turn: reading the clock each
+        // time cost more than most scripts' own work, so it is read every
+        // CLOCK_EVERY asks (a few microseconds of script apart).
+        // A limit once seen passed stays passed, for every VM on that same
+        // limit (a callee runs on its caller's), with no clock to read.
+        let asks = Cell::new(0u32);
         lua.set_interrupt(move |_| {
-            if d.get().is_some_and(|at| Instant::now() > at) {
+            let Some(at) = d.get() else { return Ok(VmState::Continue) };
+            let passed = PASSED.with(|p| p.get() == Some(at)) || {
+                let n = asks.get().wrapping_add(1);
+                asks.set(n);
+                n.is_multiple_of(CLOCK_EVERY) && Instant::now() > at
+            };
+            if passed {
+                PASSED.with(|p| p.set(Some(at)));
                 if strict.get() { return Err(mlua::Error::runtime("NUI callback exceeded its time budget")); }
                 // The limit stays passed until the call ends: a script that
                 // catches this error gets no time of its own.
@@ -889,7 +902,6 @@ impl Calls {
             .map(|(from, _, _)| from.clone());
         (caller, stack.len() as u32)
     }
-
     /// Number of running resources on this side.
     pub fn count(&self) -> usize {
         self.0
@@ -932,7 +944,6 @@ impl Calls {
         };
         vm.fivem_meta.borrow().get(key).map_or(0, Vec::len)
     }
-
     /// `resource`'s function `name` called with `args` (the values of the
     /// caller's `lua`), for a caller whose time ends at `until`. The values
     /// cross as JSON. The answer, or why not.
@@ -1069,6 +1080,15 @@ const MOST_DEPTH: usize = 32;
 /// How many values it may hold, each written out wherever it is shared (so a flat list of about a million
 /// numbers, more JSON than a message carries anyway).
 const MOST_TO_JSON: usize = 1 << 20;
+
+thread_local! {
+    /// The last time limit seen passed on this thread.
+    static PASSED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// How many of Luau's interrupt asks (calls and loop turns) pass between
+/// two looks at the clock for the time limit.
+const CLOCK_EVERY: u32 = 64;
 
 /// How many timers a script may have at once. Each is a table and a function
 /// that live until they run or are cleared, and nothing bounded them: a loop

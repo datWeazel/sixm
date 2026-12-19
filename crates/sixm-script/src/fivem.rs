@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -426,7 +426,7 @@ impl Vm {
         self.function("__fivem", "kvp_get", move |lua, key: String| a.borrow().get(&key).map_or(Ok(Value::Nil), |v| to_lua(lua, v)))?;
         let a = all.clone();
         self.function("__fivem", "kvp_keys", move |_, ()| Ok(a.borrow().keys().cloned().collect::<Vec<_>>()))?;
-        self.function("__fivem", "kvp_set", move |_, (key, value): (String, Value)| {
+        let set = move |_: &mlua::Lua, (key, value): (String, Value)| {
             let value = match value {
                 Value::Nil => None,
                 Value::String(s) => Some(Json::from(s.to_str()?.to_string())),
@@ -442,22 +442,33 @@ impl Vm {
                 Some(v) => all.insert(key.clone(), v),
                 None => all.remove(&key),
             };
-            let text = serde_json::to_vec(&*all).map_err(mlua::Error::external)?;
-            if text.len() > KVP_MOST {
+            // Keep reads in step with the file. Otherwise a retry looks like
+            // a no-op and the next unrelated save includes the failed change.
+            if let Err(e) = save_kvp(&file, &all) {
                 match before {
                     Some(v) => all.insert(key, v),
                     None => all.remove(&key),
                 };
-                return Err(mlua::Error::runtime("this resource keeps too much"));
+                return Err(e);
             }
-            if let Some(dir) = file.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            // Whole or not at all.
-            let new = file.with_extension("new");
-            std::fs::write(&new, text).and_then(|()| std::fs::rename(&new, &file)).map_err(|e| mlua::Error::runtime(format!("not kept: {e}")))
-        })
+            Ok(())
+        };
+        self.function("__fivem", "kvp_set", set)
     }
+}
+
+fn save_kvp(file: &Path, all: &serde_json::Map<String, Json>) -> mlua::Result<()> {
+    let text = serde_json::to_vec(all).map_err(mlua::Error::external)?;
+    if text.len() > KVP_MOST {
+        return Err(mlua::Error::runtime("this resource keeps too much"));
+    }
+    let not_kept = |e| mlua::Error::runtime(format!("not kept: {e}"));
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(not_kept)?;
+    }
+    let new = file.with_extension("new");
+    std::fs::write(&new, text).map_err(not_kept)?;
+    std::fs::rename(&new, file).map_err(not_kept)
 }
 
 #[cfg(test)]

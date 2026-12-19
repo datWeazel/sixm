@@ -43,7 +43,6 @@
 | A7D6A859FDAD2D4A | GET_GAMEPLAY_CAM_ROT | Vector3 GET_GAMEPLAY_CAM_ROT(int p0) | db | title+0x3cd1fc0 |
 | B701846E24BBE5E4 |  | slots `i i` -> `q` |  | title+0x3cd2020 |
 | D2C1EBD7A96107A6 |  | slots `i` -> `q` |  | title+0x3cd2080 |
-| 47B44F3D493AC37E |  | slots `i` -> `q` |  | title+0x3cd20f0 |
 | D1BBE23BA6FE756F |  | slots `i` -> `q` |  | title+0x3cd2150 |
 | BF3452B158BC08F6 |  | slots `i` -> `q` |  | title+0x3cd21b0 |
 | 453AE3B23F2C6BF2 |  | slots `-` -> `q` |  | title+0x3cd2210 |
@@ -177,7 +176,6 @@
 | 3B5BB7C7A8F1CA0A | SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE | void SET_GAMEPLAY_CAM_SHAKE_AMPLITUDE(float p0) | db | title+0x3cd74b0 |
 | E72CDC3C0B121FAC |  | slots `i i` -> `-` |  | title+0x3cd7500 |
 | 7020758A01022391 |  | slots `i f` -> `-` |  | title+0x3cd7550 |
-| 6DA2FD9E44C7B556 |  | slots `i i` -> `-` |  | title+0x3cd75a0 |
 | 4B5929AFD4A6BC22 |  | slots `i i` -> `-` |  | title+0x3cd75f0 |
 | CE7502732F028AF2 |  | slots `q i` -> `-` |  | title+0x3cd7640 |
 | 87417DE2610632F0 |  | slots `i i` -> `-` |  | title+0x3cd7690 |

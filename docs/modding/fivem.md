@@ -41,7 +41,8 @@ Before you start, some scripts won't work whatever you do:
 | Threads and time | `CreateThread`, `Wait`, `SetTimeout`, `Citizen.Await`, promises |
 | Events | `AddEventHandler`, `RegisterNetEvent`, `TriggerEvent`, `TriggerServerEvent`, `TriggerClientEvent`, `CancelEvent` |
 | Commands and keys | `RegisterCommand`, `ExecuteCommand`, `RegisterKeyMapping` (keyboard) |
-| Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for FasterMP admins) |
+| Players | `GetPlayers`, `GetPlayerName`, `GetPlayerIdentifiers` (`license:`, and `fluxer:` for a player signed in with Fluxer), `DropPlayer`, `IsPlayerAceAllowed` (true for FasterMP admins), `GetPlayerPing`, `GetPlayerTimeOnline`. `GetPlayerTokens` is an empty list: ban by identifier ([reference](reference.md#server-players)) |
+| A player on the server | `GetEntityCoords`, `GetEntityHeading`, `GetEntityVelocity` and `GetEntitySpeed` on `GetPlayerPed(id)`, as their game last said: a claim, not proof |
 | Routing buckets | `SetPlayerRoutingBucket`, `GetPlayerRoutingBucket`, their `Entity` kin for a player's ped, and `SetRoutingBucketPopulationEnabled`: FasterMP's zones |
 | Joining | `playerConnecting` with `setKickReason`, `CancelEvent` and deferrals (`defer`, `done`) for whitelists, bans and queues: `source` and `GetPlayerIdentifiers` work before they are in. The joining game shows no `deferrals.update` text or cards ([reference](reference.md#compatibility-events)) |
 | Deaths | `baseevents:onPlayerKilled` and `baseevents:onPlayerDied` on the server, from the player's own game (a claim, as `player_died`), and in that player's own game too, for their own death (`own_died`); `playerDropped` says why they went |
@@ -54,17 +55,19 @@ Before you start, some scripts won't work whatever you do:
 | State bags | `Player(id).state`, `LocalPlayer.state`, `GlobalState` and `AddStateBagChangeHandler`, as FasterMP's player data (`GlobalState` is player 0's, the server's own): the server's replicated sets reach every game. `Entity(e).state` isn't here yet ([reference](reference.md#state-bags)) |
 | Pages | `SendNUIMessage`, `RegisterNUICallback`, `SetNuiFocus`, jQuery |
 | Text | `chat:addMessage`; `chat:addSuggestion`, `chat:removeSuggestion` and `chat:clear` for the chat box ([reference](reference.md#bundled-resource-events)); help text and notifications come as FasterMP notices |
-| Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, shape tests and their like |
-| Your own character | `SetEntityCoords`, `SetPedIntoVehicle`, `TaskLeaveVehicle`, `SetEntityHealth`, `NetworkResurrectLocalPlayer`, `GetSelectedPedWeapon`, `RemoveWeaponFromPed`, the ammo ones and their kin, for `PlayerPedId()` only, made from FasterMP's functions in section 3. A seat only in a car the server shares |
+| Looking at the game | `GetEntityCoords`, `GetEntityHeading`, `GetEntitySpeed`, `GetEntityHealth`, `GetEntityMaxHealth`, `GetPedMaxHealth`, `GetEntityModel`, `GetVehiclePedIsIn`, `GetPedInVehicleSeat`, `IsPedInAnyVehicle`, `IsPedSittingInAnyVehicle`, `IsPedSittingInVehicle`, `IsPedInVehicle`, `IsPedOnFoot`, `IsPedDeadOrDying`, `IsPedRagdoll`, `IsPedMale`, `IsPlayerDead`, `GetVehicleBodyHealth`, the clock (`GetClockHours` and its kin), shape tests and their like |
+| Your own character | `SetEntityCoords`, `SetPedIntoVehicle`, `TaskLeaveVehicle`, `SetEntityHealth`, `NetworkResurrectLocalPlayer`, `FreezeEntityPosition`, `SetEntityInvincible`, `SetEntityHeading`, `GetSelectedPedWeapon`, `GetCurrentPedWeapon`, `IsPedArmed`, `RemoveWeaponFromPed`, the ammo ones and their kin, for `PlayerPedId()` only, made from FasterMP's functions in section 3. `SetPlayerInvincible` takes the player, not the ped: `PlayerId()` (or -1). A seat only in a car the server shares |
+| The car you drive | `SetVehicleEngineOn`, `SetVehicleFixed`, `SetVehicleDeformationFixed`; `SetVehicleDoorOpen`, `SetVehicleDoorShut`, `SetVehicleDoorsShut` and `GetVehicleDoorAngleRatio` (open or shut, not how far), also for a shared car by its network ID, with `car.door`'s rules; `SetVehicleIndicatorLights`, `SetVehicleLights`, `SetVehicleFullbeam`, `SetVehicleSiren`, `IsVehicleSirenOn` and `GetVehicleLightsState`, as `car.lights` for the car you drive ([reference](reference.md#client-changes-and-controls)) |
 | The map | `RequestIpl` and its kin, `SetNewWaypoint`, `SetWaypointOff`, `IsWaypointActive`, and the waypoint as `GetFirstBlipInfoId(8)` |
-| Animations, fades, wanted level | `TaskPlayAnim`, `StopAnimTask`, `ClearPedTasks`, `IsEntityPlayingAnim` and the anim dictionary calls for the player's own character; `DoScreenFadeOut`/`In` and their questions; `GetPlayerWantedLevel`, `SetPlayerWantedLevel`, `ClearPlayerWantedLevel`, `SetMaxWantedLevel` for `PlayerId()`; `ShutdownLoadingScreen` ([reference](reference.md#client-changes-and-controls)) |
+| Animations, fades, wanted level | `TaskPlayAnim`, `StopAnimTask`, `ClearPedTasks`, `IsEntityPlayingAnim` and the anim dictionary calls for the player's own character; `DoScreenFadeOut`/`In` and their questions; `GetPlayerWantedLevel`, `SetPlayerWantedLevel`, `ClearPlayerWantedLevel`, `SetMaxWantedLevel` for `PlayerId()`; `StartScreenEffect`, `AnimpostfxPlay` and their stops, `SetTimecycleModifier` and its strength, as `screen.effect` and `screen.filter` (only the effects and filters those take); `ShutdownLoadingScreen` ([reference](reference.md#client-changes-and-controls)) |
 | Ground markers | `DrawMarker`, called every frame as in FiveM, as FasterMP's `marker.set`: arrows and chevrons stand as a chevron, the rest as a cylinder, in the nearest of red, blue, green, yellow and white. Up to 32 a resource ([reference](reference.md#client-pages-and-notices)) |
-| Controls | `IsControlJustPressed` and its kin: the key GTA V gives the control on a keyboard, so `38` is `E`. Mouse controls are never pressed. `DisableControlAction` for jump, enter, attack, aim, punches and the weapon wheel |
+| Controls | `IsControlJustPressed` and its kin: the key GTA V gives the control on a keyboard, so `38` is `E`. Mouse controls are never pressed. `DisableControlAction` for jump, enter, attack, aim, punches and the weapon wheel; `SetPlayerControl` and `IsPlayerControlOn` for `PlayerId()` |
 | A shared car's ID | `VehToNet`, `NetworkGetNetworkIdFromEntity` and `NetToVeh`, `NetworkGetEntityFromNetworkId`: the object ID the server uses, and back. 0 for a street car or one not bound here |
 | Cars on the server | `NetworkGetEntityFromNetworkId` and back, `GetVehiclePedIsIn`, `GetPedInVehicleSeat(veh, -1)`, `NetworkGetEntityOwner`, `GetEntityCoords`, `GetAllVehicles`, `DeleteEntity`: shared cars, by the network ID the game's `VehToNet` gives ([reference](reference.md#server-players)) |
 
 Some answers are fixed: `GetPlayerEndpoint` is empty, a
-car's plate is empty. `DrawText` does nothing: use a page or a notice.
+car's plate is empty, and `GetGameBuildNumber` is 0, since this isn't GTA V:
+a script that checks for a build takes its oldest path. `DrawText` does nothing: use a page or a notice.
 `GetConvar` and its kin read the host's `[convars]` and `[convars_players]`
 tables in `server.toml`
 ([settings for scripts](../hosting/server-toml.md#settings-for-scripts-convars)),
@@ -95,7 +98,7 @@ FiveM's don't have.
 | `IsControlJustPressed` | `input.pressed("e")` in the game, or `RegisterKeyMapping` |
 | `DrawText`, `AddTextEntry` | `ui.show`, `ui.notify`, or a page |
 | `GiveWeaponToPed` | `give_weapon(id, name)` on the server, with the bundled weapons resource |
-| `AddBlipForCoord` | works as a point on the map, with its limits ([reference](reference.md#client-game-queries)): FiveM's sprite numbers and colours are not translated |
+| `AddBlipForCoord` | works as a point on the map, with its limits ([reference](reference.md#client-game-queries)): FiveM's sprite numbers and colours are not translated. The usual set-up calls (`SetBlipDisplay`, `SetBlipAsShortRange`, the name commands) go through, `GetBlipInfoIdCoord` reads its place back, and `SetBlipRoute` puts the waypoint on it until the route is turned off, the blip removed or the resource stops (`map.route`) |
 | `SetPedComponentVariation`, `CreatePed`, `CreateObject` | nothing yet |
 
 **Models are different.** This is another game: `sultan` isn't in it, and

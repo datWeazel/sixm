@@ -248,6 +248,10 @@ pub struct World {
     /// The game's own police on the streets in free roam: `Some(false)` asks every game that reads this to make no new ones (older games still do). `None` leaves each game's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cops: Option<bool>,
+    /// The game's cash and bank (BuckMe) on the HUD and the map: `Some(true)`
+    /// hides them on any server, empty world or not (older games still show them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hide_cash: Option<bool>,
 }
 
 fn is_false(value: &bool) -> bool { !value }
@@ -278,7 +282,13 @@ impl EmptyParts {
     pub const UNLOCK_DOORS: u32 = 256;
     /// Focus (the player's special ability) off, and its HUD bar hidden.
     pub const DISABLE_FOCUS: u32 = 512;
-    pub const ALL: EmptyParts = EmptyParts(1023);
+    /// The game's own ATMs (its world system "ATMs" switched off).
+    pub const BLOCK_ATMS: u32 = 1024;
+    /// The game's scooter rentals (its world system "Rentals" switched off).
+    pub const BLOCK_RENTALS: u32 = 2048;
+    /// The stock items in car trunks (each car's loot table emptied).
+    pub const BLOCK_CAR_STORAGE: u32 = 4096;
+    pub const ALL: EmptyParts = EmptyParts(8191);
 
     pub fn has(self, part: u32) -> bool { self.0 & part != 0 }
 }
@@ -308,6 +318,7 @@ impl Default for World {
             wanted: None,
             max_wanted: None,
             cops: None,
+            hide_cash: None,
         }
     }
 }
@@ -871,6 +882,11 @@ pub struct LookVariants {
     /// Persistent absence, never an instruction to spawn an object.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub knocked_off: Vec<u32>,
+    /// The sender says the items are everything drawn on them, nothing carried
+    /// over from an earlier look. Only then may a copy take off what is missing.
+    /// Older peers drop it, and a look without it strips nothing.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub whole: bool,
 }
 
 impl LookVariants {
@@ -879,7 +895,8 @@ impl LookVariants {
             self.knocked_off.clear();
         }
         self.preset = self.preset.filter(|&key| key != 0);
-        if self.model == 0 || (self.pairs.is_empty() && self.preset.is_none() && self.knocked_off.is_empty()) || self.pairs.len() > 32
+        if self.model == 0 || (self.pairs.is_empty() && self.preset.is_none() && self.knocked_off.is_empty() && !self.whole)
+            || self.pairs.len() > 32
             || self.pairs.iter().any(|&(item, variant)| item == 0 || variant == 0 || !items.contains(&item))
         {
             return None;
@@ -3428,6 +3445,12 @@ mod weather_compat {
         struct Legacy { hour: u8, ambient: bool }
         let l: Legacy = serde_json::from_value(v).unwrap();
         assert_eq!((l.hour, l.ambient), (9, true), "an older game skips it");
+        let mut w: World = serde_json::from_str(old).unwrap();
+        assert_eq!(w.hide_cash, None);
+        w.hide_cash = Some(true);
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["hide_cash"], true);
+        assert_eq!(serde_json::from_value::<World>(v).unwrap(), w);
     }
 }
 

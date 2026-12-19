@@ -1481,6 +1481,7 @@ mod tests {
         let items_a = vec![10, 20];
         let vars_a = larp_net::proto::LookVariants {
             knocked_off: vec![],
+            whole: false,
             model: model_a,
             pairs: vec![(10, 100)],
             preset: Some(7),
@@ -1507,6 +1508,7 @@ mod tests {
         let items_x = vec![99];
         let vars_x = larp_net::proto::LookVariants {
             knocked_off: vec![],
+            whole: false,
             model: bad_x,
             pairs: vec![(99, 999)],
             preset: Some(88),

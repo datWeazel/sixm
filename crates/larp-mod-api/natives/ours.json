@@ -1720,6 +1720,8 @@
   }
  ],
  "MISC": [
+  {"name": "_SET_WORLD_SYSTEM_ENABLED", "hash": "0x6da2fd9e44c7b556", "return_type": "void", "params": [{"type": "Hash", "name": "name"}, {"type": "bool", "name": "on"}], "tested": false, "comment": "Static only, title+0x3CD75A0. Switches a named world system (joaat of names in the story script, e.g. 'ATMs' 0x1C7A8485, 'Rentals' 0x2C71251F) on or off for the calling script: true adds a (script id, name) pair and the name to the set of systems on; false drops the caller's pair and the name unless another script holds it. A script that ends drops its pairs. FasterMP's empty world switches ATMs and Rentals off (#640)."},
+  {"name": "_IS_WORLD_SYSTEM_ENABLED", "hash": "0x47b44f3d493ac37e", "return_type": "bool", "params": [{"type": "Hash", "name": "name"}], "tested": false, "comment": "Static only, title+0x3CD20F0. Whether the named world system is in the set _SET_WORLD_SYSTEM_ENABLED keeps."},
   {
    "name": "SET_WEATHER_TYPE",
    "hash": "0x01f6a4a5a6e8b0e5",

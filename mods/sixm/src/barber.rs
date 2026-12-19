@@ -101,6 +101,7 @@ mod tests {
                 .sampled(
                     sample,
                     Some(vec![(cut, BASE_VARIANT), (beard, BASE_VARIANT)]),
+                    false,
                 )
                 .unwrap();
             let wire = wire_look_variants(model, pairs, None).unwrap();

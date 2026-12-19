@@ -958,8 +958,9 @@ function GetResourceState(res)
 end
 function GetResourcePath(res) return res end
 function LoadResourceFile(res, path)
-    if res ~= me_name then return nil end
-    return if SIDE_SERVER then host.read(path) else sixm_files.read(path)
+    if raw_type(res) ~= "string" or raw_type(path) ~= "string" then return nil end
+    if SIDE_SERVER then return host.read(res, path) end
+    return if res == me_name then sixm_files.read(path) else nil
 end
 function SaveResourceFile(res, path, data)
     return SIDE_SERVER and res == me_name and host.write(path, tostring(data))
@@ -981,6 +982,7 @@ function SetResourceKvpFloat(key, v) host.kvp_set(key, tonumber(v) or 0) end
 function DeleteResourceKvp(key) host.kvp_set(key, nil) end
 SetResourceKvpNoSync, SetResourceKvpIntNoSync, SetResourceKvpFloatNoSync, DeleteResourceKvpNoSync =
     SetResourceKvp, SetResourceKvpInt, SetResourceKvpFloat, DeleteResourceKvp
+function FlushResourceKvp() end
 local finds, next_find = {}, 0
 function StartFindKvp(prefix)
     local keys = {}
@@ -2284,13 +2286,50 @@ if not game then return end
 for name, f in game do
     if name:sub(1, 1) ~= "_" then host.env[name] = f end
 end
-for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords", "GetEntityForwardVector",
+for _, name in { "GetEntityCoords", "GetEntityVelocity", "GetEntityRotation", "GetOffsetFromEntityInWorldCoords",
+        "GetOffsetFromEntityGivenWorldCoords", "GetEntityForwardVector",
         "GetGameplayCamCoord", "GetGameplayCamRot", "GetFinalRenderedCamCoord", "GetFinalRenderedCamRot" } do
     local f = game[name]
     if f then
         host.env[name] = function(...)
             local x, y, z = f(...)
             return vector3(x, y, z)
+        end
+    end
+end
+do
+    local function entity_basis(e)
+        local pos = if host.env.GetEntityCoords then host.env.GetEntityCoords(e) else vector3(0, 0, 0)
+        local rot = if host.env.GetEntityRotation then host.env.GetEntityRotation(e, 2)
+            elseif host.env.GetEntityHeading then vector3(0, 0, host.env.GetEntityHeading(e))
+            else vector3(0, 0, 0)
+        local rx, ry, rz = math.rad(rot.x), math.rad(rot.y), math.rad(rot.z)
+        local cx, sx = math.cos(rx), math.sin(rx)
+        local cy, sy = math.cos(ry), math.sin(ry)
+        local cz, sz = math.cos(rz), math.sin(rz)
+        local forward = vector3(-cx * sz, cx * cz, sx)
+        local right = vector3(cy * cz - sx * sy * sz, cy * sz + sx * sy * cz, -cx * sy)
+        local up = vector3(sy * cz + sx * cy * sz, sy * sz - sx * cy * cz, cx * cy)
+        return forward, right, up, pos
+    end
+    if game.GetEntityMatrix then
+        local f = game.GetEntityMatrix
+        function GetEntityMatrix(e)
+            local fx, fy, fz, rx, ry, rz, ux, uy, uz, px, py, pz = f(e)
+            return vector3(fx, fy, fz), vector3(rx, ry, rz), vector3(ux, uy, uz), vector3(px, py, pz)
+        end
+    elseif game.GetEntityCoords then
+        function GetEntityMatrix(e) return entity_basis(e) end
+    end
+    if not host.env.GetOffsetFromEntityGivenWorldCoords and game.GetEntityCoords then
+        function GetOffsetFromEntityGivenWorldCoords(e, wx, wy, wz)
+            local forward, right, up, pos = entity_basis(e)
+            local d = vector3(wx, wy, wz) - pos
+            return vector3(
+                d.x * right.x + d.y * right.y + d.z * right.z,
+                d.x * forward.x + d.y * forward.y + d.z * forward.z,
+                d.x * up.x + d.y * up.y + d.z * up.z
+            )
         end
     end
 end
@@ -2317,6 +2356,49 @@ if game.IsPedInAnyVehicle and game.GetVehiclePedIsIn then
     function IsPedOnFoot(ped)
         if game.DoesEntityExist and game.DoesEntityExist(ped) ~= true then return false end
         return in_car(ped) == nil
+    end
+end
+-- What kind of vehicle a ped sits in, from the model of the one the game
+-- has them in.
+if game.GetVehiclePedIsIn and game.GetEntityModel then
+    local function vehicle_of(ped)
+        local v = game.GetVehiclePedIsIn(ped, false)
+        return if v and v ~= 0 then v else nil
+    end
+    local function in_kind(...)
+        local tests = {}
+        for _, name in { ... } do
+            if game[name] then table.insert(tests, game[name]) end
+        end
+        if #tests == 0 then return nil end
+        return function(ped)
+            local v = vehicle_of(ped)
+            if not v then return false end
+            local model = game.GetEntityModel(v)
+            for _, test in tests do
+                if test(model) == true then return true end
+            end
+            return false
+        end
+    end
+    IsPedInAnyHeli = in_kind("IsThisModelAHeli")
+    IsPedInAnyPlane = in_kind("IsThisModelAPlane")
+    IsPedInAnyBoat = in_kind("IsThisModelABoat", "IsThisModelAJetski")
+    if game.GetVehicleClass then
+        -- Motorcycles (8) and bicycles (13), as FiveM's classes number them.
+        function IsPedOnAnyBike(ped)
+            local v = vehicle_of(ped)
+            if not v then return false end
+            local class = game.GetVehicleClass(v)
+            return class == 8 or class == 13
+        end
+    end
+end
+if game.GetPlayerPed and game.IsEntityDead then
+    -- Playing: the player has a character, and it is alive.
+    function IsPlayerPlaying(player)
+        local ped = game.GetPlayerPed(player)
+        return ped ~= nil and ped ~= 0 and game.IsEntityDead(ped) ~= true
     end
 end
 if game.GetModelDimensions then

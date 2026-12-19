@@ -200,14 +200,6 @@ fn save(db: &Connection, dir: &Path, name: &str, limit: u64, stop: &Arc<AtomicBo
     );
     Ok(())
 }
-// Previous publications already passed full validation. Never count partial files.
-fn looks_like_snapshot(path: &Path) -> bool {
-    let mut header = [0u8; 16];
-    standalone(path).is_ok()
-        && path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() >= 512)
-        && fs::File::open(path).and_then(|mut f| std::io::Read::read_exact(&mut f, &mut header)).is_ok()
-        && &header == b"SQLite format 3\0"
-}
 fn last(root: &Path, file: &str) -> DatabaseResult<Option<SystemTime>> {
     let parent = root.join("backups");
     let dir = parent.join(file);
@@ -497,16 +489,24 @@ impl Job {
                     })
                     .collect();
                 days.sort_unstable();
-                let mut verified = 0;
-                for old in days.iter().rev() {
+                // Start with the newest. Once all remaining copies fit, there's
+                // nothing to delete and no need to read them.
+                let mut keep = 7;
+                while days.len() > keep {
                     checkpoint(stop)?;
+                    let old = days.pop().unwrap();
                     let stale = dir.join(format!("day-{old}.db"));
-                    if !looks_like_snapshot(&stale) {
-                        eprintln!("db {file}: keeping unverified daily snapshot {old} for inspection");
+                    // Today's copy was checked in save. Older ones must still
+                    // pass the restore checks before we count or delete them.
+                    if old != day && read_snapshot(&stale, cfg.file_bytes, stop).is_err() {
+                        checkpoint(stop)?;
+                        eprintln!(
+                            "db {file}: keeping unverified daily snapshot {old} for inspection"
+                        );
                         continue;
                     }
-                    verified += 1;
-                    if verified <= 7 {
+                    if keep > 0 {
+                        keep -= 1;
                         continue;
                     }
                     standalone(&stale)?;

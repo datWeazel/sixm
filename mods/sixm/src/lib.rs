@@ -64,6 +64,7 @@ mod door_probe;
 mod ipl_probe;
 mod ipl_test;
 mod money_hud;
+mod world_systems;
 mod player_limits;
 mod damage;
 mod discord;

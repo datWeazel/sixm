@@ -8,8 +8,25 @@ import { isIP } from "node:net";
 import { clientAddress, readLimits } from "./limits.js";
 import { HASH as ICON_HASH } from "./icons.js";
 
-/** How long a server stays listed after its last heartbeat (s). */
-export const KEEP_FOR = 300;
+/** How often a game server beats (larp-net `list::HEARTBEAT_EVERY`, s). */
+export const HEARTBEAT_EVERY = 90;
+/** Room for a heartbeat arriving late: request time, retries, timer drift (s). */
+export const LATE_BEAT = 60;
+/**
+ * How long a server stays listed after its last heartbeat (s), on every copy
+ * of the site: each drops it by its own clock, so a dead server leaves the
+ * whole list this long after its last beat.
+ *
+ * Long enough that one lost heartbeat never hides a live server. The beat
+ * after a lost one comes 2 x HEARTBEAT_EVERY (+ LATE_BEAT) after the last.
+ * It may land on a copy that has just copied to the database, so it reaches
+ * the database up to SYNC_EVERY_MS (lib/store.js, 150 s) later, and another
+ * copy may have read the database just before that, so it reads it up to
+ * SYNC_EVERY_MS later again: 2 x 90 + 60 + 2 x 150 = 540. Keep it under a
+ * goodbye's life (GOODBYE_KEEP_MS, 600 s), or a stale copy could bring back a
+ * server that said goodbye. test/synced.test.js checks both.
+ */
+export const KEEP_FOR = 540;
 /** Heartbeats closer together than this are refused (s). */
 export const BEAT_AT_MOST_EVERY = 10;
 /** How far a heartbeat's clock may be from ours (s). */

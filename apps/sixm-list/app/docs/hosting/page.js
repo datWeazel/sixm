@@ -49,8 +49,11 @@ export default function Hosting() {
       <p>
         For public sessions, look for your name in the{" "}
         <Link href="/servers">server browser</Link>. The directory refreshes
-        every minute. Servers normally check in every 90 seconds and expire
-        after five minutes without an update.
+        every minute. Servers check in every 90 seconds. A new server can take
+        about five minutes to show everywhere, and so can player counts. A
+        server that stops without shutting down cleanly stays listed for up to
+        nine minutes after its last check-in; one lost check-in never takes a
+        running server off the list.
       </p>
       <h2>Keep your identity</h2>
       <p>

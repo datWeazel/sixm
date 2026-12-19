@@ -800,6 +800,7 @@ pub fn disconnect_and_clear(m: &Mod) -> bool {
 /// anew), so keeping them left each car and person twice once it sent them
 /// again (2026-12-12).
 fn clear_replicas(m: &Mod) {
+    crate::world_systems::clear(m);
     crate::story::suppress_shops(m, false);
     net().wanted.stop(m);
     crate::gestures::clear(m);
@@ -1307,6 +1308,11 @@ pub fn tick(m: &Mod) {
             crate::ui::notify(m, hint, 8000);
             console::line_from(m, "net", hint, larp_mod_api::Tone::Warn);
             return;
+        }
+        {
+            use larp_net::proto::EmptyParts as P;
+            let part = |bit| crate::story::free(m) && empty_part(&view_now, bit);
+            crate::world_systems::tick(m, part(P::BLOCK_ATMS), part(P::BLOCK_RENTALS), part(P::BLOCK_CAR_STORAGE));
         }
         crate::story::suppress_shops(m, empty_part(&view_now, larp_net::proto::EmptyParts::BLOCK_SHOPS));
         crate::gestures::tick(m, client, &view_now, &events);
@@ -1854,6 +1860,11 @@ pub(crate) fn empty_world(view: &larp_net::View) -> bool {
 /// of its empty world on. A server from before parts keeps them all on.
 pub(crate) fn empty_part(view: &larp_net::View, part: u32) -> bool {
     empty_world(view) && view.world_now().is_some_and(|world| world.empty_part(part))
+}
+
+/// Whether the server hides the game's cash and bank, empty world or not.
+pub(crate) fn hides_cash(view: &larp_net::View) -> bool {
+    view.id.is_some() && view.world_now().is_some_and(|world| world.hide_cash == Some(true))
 }
 
 pub(crate) fn tick_resources(m: &Mod) {

@@ -121,6 +121,8 @@ CI can't run the game, so every gameplay change also needs a check in the real g
 
 - New events and functions go in [docs/modding/reference.md](docs/modding/reference.md) in the same pull
   request: their arguments, which side (server or client), limits, and an example.
+- Add FiveM tests to the matching area file in `crates/sixm-script/src/fivem/tests/` and doc rows to the
+  matching section of the reference, never to the end of the biggest one: that is what makes open PRs collide.
 - Prefer FiveM's names and shapes when there is a FiveM equivalent, so existing scripts port easily.
 - A change to a bundled resource bumps its version in its manifest (for example 1.2 → 1.3).
 - Anything a script can trigger on other players needs an opt-in or a server setting, and a rate limit.

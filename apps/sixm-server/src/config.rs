@@ -222,6 +222,7 @@ pub struct Config {
     nameplates: Option<bool>,
     cops: Option<bool>,
     empty_world_parts: Option<EmptyWorldParts>,
+    hide_cash: Option<bool>,
     wanted: Option<bool>,
     idle_heartbeat: Option<bool>,
     compact_voice: Option<bool>,
@@ -410,6 +411,9 @@ struct EmptyWorldParts {
     unlimited_stamina: Option<bool>,
     disable_focus: Option<bool>,
     unlock_doors: Option<bool>,
+    block_atms: Option<bool>,
+    block_rentals: Option<bool>,
+    block_car_storage: Option<bool>,
 }
 
 impl EmptyWorldParts {
@@ -427,6 +431,9 @@ impl EmptyWorldParts {
             (self.unlimited_stamina, P::UNLIMITED_STAMINA),
             (self.disable_focus, P::DISABLE_FOCUS),
             (self.unlock_doors, P::UNLOCK_DOORS),
+            (self.block_atms, P::BLOCK_ATMS),
+            (self.block_rentals, P::BLOCK_RENTALS),
+            (self.block_car_storage, P::BLOCK_CAR_STORAGE),
         ] {
             if on == Some(false) {
                 bits &= !part;
@@ -661,6 +668,11 @@ pub fn apply(args: &mut Args, given: &ArgMatches, c: Config) {
         && !flag("no_nameplates")
     {
         args.no_nameplates = !v;
+    }
+    if let Some(v) = c.hide_cash
+        && !flag("hide_cash")
+    {
+        args.hide_cash = v;
     }
     if let Some(v) = c.cops
         && !flag("no_cops")
@@ -951,6 +963,27 @@ mod tests {
         assert!(!bits.has(P::BLOCK_WEAPON_WHEEL) && !bits.has(P::HIDE_MAP_ICONS));
         assert!(bits.has(P::HIDE_CASH) && bits.has(P::HIDE_MAP_TABS) && bits.has(P::UNLIMITED_STAMINA));
         assert!(toml::from_str::<Config>("[empty_world_parts]\nhide_money = false\n").is_err(), "a misspelt part is refused");
+        // The stock ATMs, rentals and trunk storage are parts too, on unless set off.
+        assert!(bits.has(P::BLOCK_ATMS) && bits.has(P::BLOCK_RENTALS) && bits.has(P::BLOCK_CAR_STORAGE));
+        let c: Config = toml::from_str("[empty_world_parts]\nblock_atms = false\nblock_car_storage = false\n").unwrap();
+        let bits = c.empty_world_parts.unwrap().bits();
+        assert!(!bits.has(P::BLOCK_ATMS) && !bits.has(P::BLOCK_CAR_STORAGE) && bits.has(P::BLOCK_RENTALS));
+    }
+
+    #[test]
+    fn game_cash_can_be_hidden_without_an_empty_world() {
+        let hidden = |line: &[&str], text: &str| {
+            let (mut a, m) = parse(line);
+            apply(&mut a, &m, toml::from_str(text).unwrap());
+            a.hide_cash
+        };
+        let server = ["sixm-server"];
+        assert!(!hidden(&server, ""), "servers keep the game's money shown");
+        assert!(!hidden(&server, TEMPLATE));
+        assert!(hidden(&server, "hide_cash = true"));
+        assert!(!hidden(&server, "hide_cash = false"));
+        assert!(hidden(&["sixm-server", "--hide-cash"], "hide_cash = false"), "the flag wins");
+        assert!(!hidden(&server, "empty_world = true"), "the empty-world part is separate");
     }
 
     #[test]

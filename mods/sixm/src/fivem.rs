@@ -354,6 +354,12 @@ struct Ray {
 
 static SCRIPT_BLIPS: AtomicU64 = AtomicU64::new(0);
 
+/// The FiveM scripts' blips held, all in the companion style the pause map's
+/// Personal list takes (see `race::share_rows`).
+pub(crate) fn companion_blips() -> usize {
+    SCRIPT_BLIPS.load(Relaxed) as usize
+}
+
 #[derive(Default)]
 struct BlipHandles {
     last: u32,

@@ -3,6 +3,8 @@
 | hash | name | signature | status | notes |
 |---|---|---|---|---|
 | EC53DB2D723600CC | _REQUEST_STORY_RESUME | void _REQUEST_STORY_RESUME(uint32_t mode) | ours | title+0x3C0F4D0 -> 0x2AFE990. Live 2026-12-12: with joaat('STORY000_RESUME') = 0x1DE05EB0 the title loads the story's mode again from the last save (about 15 to 20 s), as Load Game in the pause menu does; any other value is refused. Answers nothing (0) when it works. The mode's content is applied anew. Until the loading screen has come and gone there is no script world: other natives can fault (DOES_BLIP_EXIST did). |
+| 47B44F3D493AC37E | _IS_WORLD_SYSTEM_ENABLED | bool _IS_WORLD_SYSTEM_ENABLED(Hash name) | untested | Static only, title+0x3CD20F0. Whether the named world system is in the set _SET_WORLD_SYSTEM_ENABLED keeps. |
+| 6DA2FD9E44C7B556 | _SET_WORLD_SYSTEM_ENABLED | void _SET_WORLD_SYSTEM_ENABLED(Hash name, bool on) | untested | Static only, title+0x3CD75A0. Switches a named world system (joaat of names in the story script, e.g. 'ATMs' 0x1C7A8485, 'Rentals' 0x2C71251F) on or off for the calling script: true adds a (script id, name) pair and the name to the set of systems on; false drops the caller's pair and the name unless another script holds it. A script that ends drops its pairs. FasterMP's empty world switches ATMs and Rentals off (#640). |
 | 3BD7DA745495FB31 | GET_LINE_PLANE_INTERSECTION | bool GET_LINE_PLANE_INTERSECTION(Vector3 p0, Entity p1, Entity p2, Entity p3, Any p4) | db | title+0x3e82560 |
 | 075570F6E288FDC5 |  | slots `i` -> `-` |  | title+0x3e825e0 |
 | 9E1672BF38BA217A |  | slots `i i` -> `-` |  | title+0x3e82630 |
